@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 
 namespace McpToolContractTests.Tests;
@@ -171,6 +173,102 @@ public sealed class McpServerUnderTestTests : IDisposable
 
         await Assert.ThrowsAsync<McpTransportClosedException>(
             () => McpServerUnderTest.StartAsync("/bin/sh", ["-c", "echo 'boom' >&2; exit 3"]));
+    }
+
+    [Fact]
+    public async Task StartAsync_MissingExecutable_ThrowsMcpServerStartException()
+    {
+        var ex = await Assert.ThrowsAsync<McpServerStartException>(
+            () => McpServerUnderTest.StartAsync("/nonexistent/mcp-server-binary", []));
+
+        Assert.IsType<Win32Exception>(ex.InnerException);
+        Assert.Contains("/nonexistent/mcp-server-binary", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CrashMidRequest_ReportsExitCodeAndStderr()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        const string script = """
+            IFS= read -r line
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"crasher","version":"1"}}}'
+            IFS= read -r line
+            IFS= read -r line
+            echo 'fatal: index corrupted' >&2
+            exit 7
+            """;
+
+        await using var s = await McpServerUnderTest.StartAsync("/bin/sh", ["-c", script]);
+
+        var ex = await Assert.ThrowsAsync<McpTransportClosedException>(() => s.ListToolsAsync());
+
+        Assert.Contains("exit code 7", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("fatal: index corrupted", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(7, s.ExitCode);
+    }
+
+    [Fact]
+    public async Task ChattyStderr_OneMegabyte_DoesNotDeadlockAndKeepsTail()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        const string padding = "stderr padding 0123456789 0123456789 0123456789 0123456789 0123456789";
+        var script = $"yes '{padding}' | head -c 1048576 >&2\necho 'last stderr line' >&2\n" + ShellServer.Script();
+        var server = await McpServerUnderTest.StartAsync("/bin/sh", ["-c", script]);
+
+        var tools = await server.ListToolsAsync();
+        await server.DisposeAsync();
+
+        Assert.Equal("echo", Assert.Single(tools)["name"]!.GetValue<string>());
+        Assert.True(server.StandardError.Length <= 64 * 1024);
+        Assert.EndsWith("last stderr line\n", server.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_ServerIgnoresEof_IsKilledWithinShutdownTimeout()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(_snapshotDir);
+        var pidFile = Path.Combine(_snapshotDir, "server.pid");
+        var script = $"echo $$ > '{pidFile}'; trap '' PIPE; while :; do sleep 0.05; done";
+        var shutdownTimeout = TimeSpan.FromMilliseconds(500);
+        var server = await McpServerUnderTest.StartAsync(
+            "/bin/sh", ["-c", script], new McpServerOptions { Initialize = false, ShutdownTimeout = shutdownTimeout });
+        var pid = await ReadPidAsync(pidFile);
+
+        var stopwatch = Stopwatch.StartNew();
+        await server.DisposeAsync();
+        stopwatch.Stop();
+
+        Assert.Throws<ArgumentException>(() => Process.GetProcessById(pid));
+        Assert.True(stopwatch.Elapsed < shutdownTimeout + TimeSpan.FromSeconds(1), $"Dispose took {stopwatch.Elapsed}.");
+        Assert.NotNull(server.ExitCode);
+    }
+
+    private static async Task<int> ReadPidAsync(string path)
+    {
+        for (var attempt = 0; attempt < 250; attempt++)
+        {
+            if (File.Exists(path) && int.TryParse((await File.ReadAllTextAsync(path)).Trim(), out var pid))
+            {
+                return pid;
+            }
+
+            await Task.Delay(20);
+        }
+
+        throw new TimeoutException($"The server did not write its pid to {path}.");
     }
 
     [Fact]

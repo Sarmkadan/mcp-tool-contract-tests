@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using McpToolContractTests;
 
 namespace McpContract.Cli;
@@ -29,7 +28,7 @@ internal static class ContractCommand
                 new McpServerOptions { RequestTimeout = parsed.Timeout },
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is Win32Exception or McpProtocolException or InvalidOperationException)
+        catch (Exception ex) when (ex is McpServerStartException or McpProtocolException or InvalidOperationException)
         {
             await error.WriteLineAsync($"Could not start MCP server '{parsed.Executable}': {ex.Message}").ConfigureAwait(false);
             return StartFailure;

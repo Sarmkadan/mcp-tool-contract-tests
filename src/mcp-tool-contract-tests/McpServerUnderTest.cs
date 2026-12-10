@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -48,19 +49,32 @@ public sealed class ContractVerificationOptions
 /// </summary>
 public sealed class McpServerUnderTest : IAsyncDisposable
 {
+    private const int StderrTailLength = 64 * 1024;
+    private static readonly TimeSpan ExitObservationTimeout = TimeSpan.FromSeconds(1);
+
     private readonly Func<ValueTask> _shutdown;
     private readonly Func<string> _stderr;
     private readonly Func<Exception?> _fault;
+    private readonly Func<TimeSpan, Task<int?>> _observeExit;
+    private readonly Func<int?> _exitCode;
     private int _disposed;
 
     private McpServerUnderTest(
-        McpSession session, McpServerOptions options, Func<ValueTask> shutdown, Func<string> stderr, Func<Exception?> fault)
+        McpSession session,
+        McpServerOptions options,
+        Func<ValueTask> shutdown,
+        Func<string> stderr,
+        Func<Exception?> fault,
+        Func<TimeSpan, Task<int?>> observeExit,
+        Func<int?> exitCode)
     {
         Session = session;
         Options = options;
         _shutdown = shutdown;
         _stderr = stderr;
         _fault = fault;
+        _observeExit = observeExit;
+        _exitCode = exitCode;
     }
 
     /// <summary>Gets the options the server was started with.</summary>
@@ -81,11 +95,20 @@ public sealed class McpServerUnderTest : IAsyncDisposable
     /// <summary>Gets protocol violations observed on the wire, such as non-JSON output lines.</summary>
     public IReadOnlyList<string> ProtocolViolations => Session.ProtocolViolations;
 
-    /// <summary>Gets what a child process wrote to stderr (empty for in-process servers).</summary>
+    /// <summary>
+    /// Gets the last 64 KB (65,536 characters) of what a child process wrote to stderr; older output is
+    /// discarded and the tail may begin mid-line. Empty for in-process servers.
+    /// </summary>
     public string StandardError => _stderr();
 
     /// <summary>Gets the exception that terminated an in-process server, if any.</summary>
     public Exception? ServerFault => _fault();
+
+    /// <summary>
+    /// Gets the exit code of a child process once it has exited, or <c>null</c> while it still runs
+    /// and always for in-process servers.
+    /// </summary>
+    public int? ExitCode => _exitCode();
 
     /// <summary>Gets a value indicating whether the server has closed its output.</summary>
     public bool HasExited => Session.IsClosed;
@@ -146,7 +169,8 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             stop.Dispose();
         }
 
-        var sut = new McpServerUnderTest(session, options, Shutdown, () => string.Empty, () => fault);
+        var sut = new McpServerUnderTest(
+            session, options, Shutdown, () => string.Empty, () => fault, _ => Task.FromResult<int?>(null), () => null);
         return await sut.InitializeOrDisposeAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -200,16 +224,59 @@ public sealed class McpServerUnderTest : IAsyncDisposable
 
             lock (stderr)
             {
-                if (stderr.Length < 64 * 1024)
+                // Trim in batches so that appending stays cheap while the buffer never holds more than twice the tail.
+                stderr.Append(e.Data).Append('\n');
+                if (stderr.Length > 2 * StderrTailLength)
                 {
-                    stderr.Append(e.Data).Append('\n');
+                    stderr.Remove(0, stderr.Length - StderrTailLength);
                 }
             }
         };
 
-        process.Start();
+        try
+        {
+            process.Start();
+        }
+        catch (Win32Exception ex)
+        {
+            process.Dispose();
+            throw new McpServerStartException($"Could not start '{startInfo.FileName}': {ex.Message}", ex);
+        }
+
         process.BeginErrorReadLine();
         var session = new McpSession(process.StandardOutput.BaseStream, process.StandardInput.BaseStream);
+
+        var exitGate = new object();
+        int? exitCode = null;
+        var processDisposed = false;
+
+        int? ObserveExit()
+        {
+            lock (exitGate)
+            {
+                if (exitCode is null && !processDisposed && process.HasExited)
+                {
+                    exitCode = process.ExitCode;
+                }
+
+                return exitCode;
+            }
+        }
+
+        async Task<int?> ObserveExitAsync(TimeSpan timeout)
+        {
+            using var wait = new CancellationTokenSource(timeout);
+            try
+            {
+                await process.WaitForExitAsync(wait.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Still running; the exit code stays unknown.
+            }
+
+            return ObserveExit();
+        }
 
         async ValueTask Shutdown()
         {
@@ -232,18 +299,25 @@ public sealed class McpServerUnderTest : IAsyncDisposable
                 }
             }
 
-            process.Dispose();
+            ObserveExit();
+            lock (exitGate)
+            {
+                processDisposed = true;
+                process.Dispose();
+            }
         }
 
         string ReadStderr()
         {
             lock (stderr)
             {
-                return stderr.ToString();
+                return stderr.Length > StderrTailLength
+                    ? stderr.ToString(stderr.Length - StderrTailLength, StderrTailLength)
+                    : stderr.ToString();
             }
         }
 
-        var sut = new McpServerUnderTest(session, options, Shutdown, ReadStderr, () => null);
+        var sut = new McpServerUnderTest(session, options, Shutdown, ReadStderr, () => null, ObserveExitAsync, ObserveExit);
         return await sut.InitializeOrDisposeAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -270,17 +344,36 @@ public sealed class McpServerUnderTest : IAsyncDisposable
     /// <param name="timeout">Timeout; defaults to <see cref="McpServerOptions.RequestTimeout"/>.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The response.</returns>
-    public Task<JsonRpcResponse> SendRequestAsync(
+    public async Task<JsonRpcResponse> SendRequestAsync(
         string method, JsonNode? parameters = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
-        => Session.RequestAsync(method, parameters, timeout ?? Options.RequestTimeout, cancellationToken);
+    {
+        try
+        {
+            return await Session.RequestAsync(method, parameters, timeout ?? Options.RequestTimeout, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (McpTransportClosedException ex)
+        {
+            throw await DescribeClosureAsync(ex).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Sends a JSON-RPC notification.</summary>
     /// <param name="method">Method name.</param>
     /// <param name="parameters">Parameters, or <c>null</c>.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task that completes when the message is written.</returns>
-    public Task SendNotificationAsync(string method, JsonNode? parameters = null, CancellationToken cancellationToken = default)
-        => Session.NotifyAsync(method, parameters, cancellationToken);
+    public async Task SendNotificationAsync(string method, JsonNode? parameters = null, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await Session.NotifyAsync(method, parameters, cancellationToken).ConfigureAwait(false);
+        }
+        catch (McpTransportClosedException ex)
+        {
+            throw await DescribeClosureAsync(ex).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Writes a raw line and waits for a response with the given id.</summary>
     /// <param name="line">The raw text to send; must not contain newlines.</param>
@@ -297,10 +390,17 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             throw new ArgumentException("Raw messages must be a single line.", nameof(line));
         }
 
-        var pending = Session.Expect(expectedId, "raw message");
-        await Session.WriteLineAsync(line, cancellationToken).ConfigureAwait(false);
-        return await Session.AwaitAsync(expectedId, "raw message", pending.Response, timeout ?? Options.RequestTimeout, cancellationToken)
-            .ConfigureAwait(false);
+        try
+        {
+            var pending = Session.Expect(expectedId, "raw message");
+            await Session.WriteLineAsync(line, cancellationToken).ConfigureAwait(false);
+            return await Session.AwaitAsync(expectedId, "raw message", pending.Response, timeout ?? Options.RequestTimeout, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (McpTransportClosedException ex)
+        {
+            throw await DescribeClosureAsync(ex).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -321,7 +421,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             throw new ArgumentException("A batch needs at least one request.", nameof(requests));
         }
 
-        return Session.BatchRequestAsync(requests, timeout ?? Options.RequestTimeout, cancellationToken);
+        return SendBatchCoreAsync(requests, timeout ?? Options.RequestTimeout, cancellationToken);
     }
 
     /// <summary>Lists every tool, following pagination cursors.</summary>
@@ -445,6 +545,42 @@ public sealed class McpServerUnderTest : IAsyncDisposable
         {
             await _shutdown().ConfigureAwait(false);
         }
+    }
+
+    private async Task<BatchResponse> SendBatchCoreAsync(
+        IReadOnlyList<(string Method, JsonNode? Parameters)> requests, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await Session.BatchRequestAsync(requests, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (McpTransportClosedException ex)
+        {
+            throw await DescribeClosureAsync(ex).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Adds the child process's exit code and stderr tail to a transport failure. Waits briefly for the
+    /// process to finish exiting, because the pipe can close a moment before the exit code is available.
+    /// </summary>
+    private async Task<McpTransportClosedException> DescribeClosureAsync(McpTransportClosedException closed)
+    {
+        var exitCode = await _observeExit(ExitObservationTimeout).ConfigureAwait(false);
+        var tail = StandardError;
+        if (exitCode is null && tail.Length == 0)
+        {
+            return closed;
+        }
+
+        var status = exitCode is null ? "the process had not exited yet" : $"exit code {exitCode}";
+        var message = $"The server closed the connection during a request ({status}).";
+        if (tail.Length > 0)
+        {
+            message += $"\nStderr tail:\n{tail}";
+        }
+
+        return new McpTransportClosedException(message, closed);
     }
 
     private static async Task<bool> WaitAsync(Task task, TimeSpan timeout)

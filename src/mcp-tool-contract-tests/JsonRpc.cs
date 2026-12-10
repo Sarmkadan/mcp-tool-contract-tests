@@ -187,6 +187,33 @@ public sealed class McpRequestTimeoutException : McpProtocolException
     }
 }
 
+/// <summary>
+/// Raised when the server's child process cannot be started, for example because the executable does not exist.
+/// </summary>
+/// <remarks>The operating system error is available as <see cref="Exception.InnerException"/>.</remarks>
+public sealed class McpServerStartException : Exception
+{
+    /// <summary>Initializes a new instance of the <see cref="McpServerStartException"/> class.</summary>
+    public McpServerStartException()
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpServerStartException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    public McpServerStartException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpServerStartException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    /// <param name="innerException">The cause.</param>
+    public McpServerStartException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
 internal static class Json
 {
     public static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
