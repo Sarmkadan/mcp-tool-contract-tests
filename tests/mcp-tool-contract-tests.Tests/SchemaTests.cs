@@ -1,0 +1,96 @@
+using System.Text.Json.Nodes;
+
+namespace McpToolContractTests.Tests;
+
+public class SchemaTests
+{
+    [Fact]
+    public void Normalize_SortsKeysRequiredAndEnum()
+    {
+        var schema = JsonNode.Parse("""{"required":["b","a","a"],"type":"object","$schema":"x","properties":{"z":{"enum":["y","x"]},"a":{"type":["string"]}}}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(schema)!.ToJsonString();
+
+        Assert.Equal("""{"properties":{"a":{"type":"string"},"z":{"enum":["x","y"]}},"required":["a","b"],"type":"object"}""", normalized);
+    }
+
+    [Fact]
+    public void Normalize_EquivalentSchemas_ProduceIdenticalText()
+    {
+        var a = JsonNode.Parse("""{"type":["null","string"],"properties":{"x":{}}}""");
+        var b = JsonNode.Parse("""{"properties":{"x":{}},"type":["string","null"]}""");
+
+        Assert.Equal(JsonSchemaNormalizer.Normalize(a)!.ToJsonString(), JsonSchemaNormalizer.Normalize(b)!.ToJsonString());
+    }
+
+    [Fact]
+    public void Normalize_PropertyNamedRequired_IsNotTreatedAsKeyword()
+    {
+        var schema = JsonNode.Parse("""{"properties":{"required":{"type":"boolean"}}}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(schema)!;
+
+        Assert.Equal("boolean", normalized["properties"]!["required"]!["type"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("""{"query":"abc"}""", true)]
+    [InlineData("""{"query":"abc","limit":5,"mode":"fast"}""", true)]
+    [InlineData("""{}""", false)]
+    [InlineData("""{"query":""}""", false)]
+    [InlineData("""{"query":"a","limit":0}""", false)]
+    [InlineData("""{"query":"a","limit":2.5}""", false)]
+    [InlineData("""{"query":"a","mode":"slow"}""", false)]
+    [InlineData("""{"query":"a","extra":1}""", false)]
+    [InlineData("""{"query":null}""", false)]
+    public void Validator_SearchSchema(string args, bool expected)
+    {
+        var schema = FakeMcpServer.SearchTool()["inputSchema"];
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(args), schema));
+    }
+
+    [Fact]
+    public void Validator_Combinators()
+    {
+        var schema = JsonNode.Parse("""{"anyOf":[{"type":"string"},{"type":"integer","minimum":10}],"not":{"const":"forbidden"}}""");
+
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create("ok"), schema));
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create(12), schema));
+        Assert.False(JsonSchemaValidator.IsValid(JsonValue.Create(3), schema));
+        Assert.False(JsonSchemaValidator.IsValid(JsonValue.Create("forbidden"), schema));
+    }
+
+    [Fact]
+    public void Snapshot_RoundTripsThroughJson()
+    {
+        var snapshot = ToolSchemaSnapshot.Create(
+            "srv",
+            [FakeMcpServer.SearchTool(), FakeMcpServer.Tool("alpha", "{}")],
+            [JsonNode.Parse("""{"name":"greet","arguments":[{"name":"who","required":true}]}""")!.AsObject()],
+            [JsonNode.Parse("""{"uri":"file:///a.txt","name":"a","mimeType":"text/plain"}""")!.AsObject()]);
+
+        var parsed = ToolSchemaSnapshot.Parse(snapshot.ToJson());
+
+        Assert.Equal(snapshot.ToJson(), parsed.ToJson());
+        Assert.Equal(["alpha", "search"], parsed.Tools.Keys);
+        Assert.Equal("srv", parsed.ServerName);
+        Assert.Empty(ContractVerifier.Compare(snapshot, parsed).Changes);
+    }
+
+    [Fact]
+    public void Snapshot_DuplicateToolName_Throws()
+    {
+        Assert.Throws<McpProtocolException>(() => ToolSchemaSnapshot.Create(
+            null, [FakeMcpServer.Tool("a", "{}"), FakeMcpServer.Tool("a", "{}")], [], []));
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("[]")]
+    [InlineData("""{"formatVersion":99}""")]
+    public void Snapshot_InvalidText_ThrowsFormatException(string text)
+    {
+        Assert.Throws<FormatException>(() => ToolSchemaSnapshot.Parse(text));
+    }
+}
