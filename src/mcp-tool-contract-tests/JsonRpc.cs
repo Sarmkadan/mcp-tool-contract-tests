@@ -1,0 +1,231 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace McpToolContractTests;
+
+/// <summary>
+/// JSON-RPC 2.0 error codes that MCP servers are expected to use.
+/// </summary>
+public static class JsonRpcErrorCodes
+{
+    /// <summary>Invalid JSON was received.</summary>
+    public const int ParseError = -32700;
+
+    /// <summary>The JSON sent is not a valid request object.</summary>
+    public const int InvalidRequest = -32600;
+
+    /// <summary>The method does not exist or is not available.</summary>
+    public const int MethodNotFound = -32601;
+
+    /// <summary>Invalid method parameters.</summary>
+    public const int InvalidParams = -32602;
+
+    /// <summary>Internal JSON-RPC error.</summary>
+    public const int InternalError = -32603;
+}
+
+/// <summary>
+/// The <c>error</c> member of a JSON-RPC response.
+/// </summary>
+/// <param name="Code">Integer error code.</param>
+/// <param name="Message">Short human readable description.</param>
+/// <param name="Data">Optional additional data.</param>
+public sealed record JsonRpcError(int Code, string Message, JsonNode? Data);
+
+/// <summary>
+/// A JSON-RPC response as received from the server under test.
+/// </summary>
+/// <param name="Id">The id echoed back by the server.</param>
+/// <param name="Result">The <c>result</c> member, if any.</param>
+/// <param name="Error">The <c>error</c> member, if it was well-formed.</param>
+/// <param name="Problem">A description of what is wrong with the response, or <c>null</c> when it is well-formed.</param>
+public sealed record JsonRpcResponse(JsonNode? Id, JsonNode? Result, JsonRpcError? Error, string? Problem)
+{
+    /// <summary>Gets a value indicating whether the response is a well-formed success response.</summary>
+    public bool IsSuccess => Problem is null && Error is null;
+
+    /// <summary>
+    /// Throws <see cref="McpProtocolException"/> unless the response is a well-formed success.
+    /// </summary>
+    /// <param name="method">The method name used in the exception message.</param>
+    /// <returns>The result node.</returns>
+    public JsonNode EnsureSuccess(string method)
+    {
+        if (Problem is not null)
+        {
+            throw new McpProtocolException($"Malformed response to '{method}': {Problem}");
+        }
+
+        if (Error is not null)
+        {
+            throw new McpProtocolException($"'{method}' failed with JSON-RPC error {Error.Code}: {Error.Message}");
+        }
+
+        return Result ?? throw new McpProtocolException($"'{method}' returned a null result.");
+    }
+
+    internal static JsonRpcResponse Parse(JsonObject message)
+    {
+        var id = message["id"]?.DeepClone();
+        var hasResult = message.ContainsKey("result");
+        var result = message["result"]?.DeepClone();
+
+        if (message.ContainsKey("error"))
+        {
+            if (message["error"] is not JsonObject error)
+            {
+                return new JsonRpcResponse(id, result, null, "'error' is not an object");
+            }
+
+            if (!Json.TryGetInt(error["code"], out var code))
+            {
+                return new JsonRpcResponse(id, result, null, "'error.code' is missing or not an integer");
+            }
+
+            var text = Json.GetString(error, "message");
+            if (text is null)
+            {
+                return new JsonRpcResponse(id, result, null, "'error.message' is missing or not a string");
+            }
+
+            var rpcError = new JsonRpcError(code, text, error["data"]?.DeepClone());
+            return hasResult
+                ? new JsonRpcResponse(id, result, rpcError, "response contains both 'result' and 'error'")
+                : new JsonRpcResponse(id, null, rpcError, null);
+        }
+
+        return hasResult
+            ? new JsonRpcResponse(id, result, null, null)
+            : new JsonRpcResponse(id, null, null, "response contains neither 'result' nor 'error'");
+    }
+}
+
+/// <summary>
+/// Raised when the server violates the MCP or JSON-RPC protocol.
+/// </summary>
+public class McpProtocolException : Exception
+{
+    /// <summary>Initializes a new instance of the <see cref="McpProtocolException"/> class.</summary>
+    public McpProtocolException()
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpProtocolException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    public McpProtocolException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpProtocolException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    /// <param name="innerException">The cause.</param>
+    public McpProtocolException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// Raised when the server closed its output (crashed or exited) while a request was outstanding.
+/// </summary>
+public sealed class McpTransportClosedException : McpProtocolException
+{
+    /// <summary>Initializes a new instance of the <see cref="McpTransportClosedException"/> class.</summary>
+    public McpTransportClosedException()
+        : base("The server closed the connection.")
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpTransportClosedException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    public McpTransportClosedException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpTransportClosedException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    /// <param name="innerException">The cause.</param>
+    public McpTransportClosedException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// Raised when the server did not answer a request within the configured timeout.
+/// </summary>
+public sealed class McpRequestTimeoutException : McpProtocolException
+{
+    /// <summary>Initializes a new instance of the <see cref="McpRequestTimeoutException"/> class.</summary>
+    public McpRequestTimeoutException()
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpRequestTimeoutException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    public McpRequestTimeoutException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="McpRequestTimeoutException"/> class.</summary>
+    /// <param name="message">The error message.</param>
+    /// <param name="innerException">The cause.</param>
+    public McpRequestTimeoutException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+internal static class Json
+{
+    public static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    public static string? GetString(JsonNode? node, string key)
+        => node is JsonObject obj && obj[key] is JsonValue value && value.GetValueKind() == JsonValueKind.String
+            ? value.GetValue<string>()
+            : null;
+
+    public static bool GetBool(JsonNode? node, string key)
+        => node is JsonObject obj && obj[key] is JsonValue value && value.GetValueKind() == JsonValueKind.True;
+
+    public static bool TryGetNumber(JsonNode? node, out double number)
+    {
+        number = 0;
+        return node is JsonValue value
+            && value.GetValueKind() == JsonValueKind.Number
+            && double.TryParse(value.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number);
+    }
+
+    public static bool TryGetInt(JsonNode? node, out int number)
+    {
+        number = 0;
+        if (!TryGetNumber(node, out var d) || d != Math.Floor(d) || d < int.MinValue || d > int.MaxValue)
+        {
+            return false;
+        }
+
+        number = (int)d;
+        return true;
+    }
+
+    public static string Kind(JsonNode? node) => node switch
+    {
+        null => "null",
+        JsonObject => "object",
+        JsonArray => "array",
+        JsonValue v => v.GetValueKind() switch
+        {
+            JsonValueKind.String => "string",
+            JsonValueKind.Number => TryGetNumber(v, out var d) && d == Math.Floor(d) && !double.IsInfinity(d) ? "integer" : "number",
+            JsonValueKind.True or JsonValueKind.False => "boolean",
+            _ => "null",
+        },
+        _ => "unknown",
+    };
+
+    public static string Text(JsonNode? node) => node?.ToJsonString() ?? "null";
+}

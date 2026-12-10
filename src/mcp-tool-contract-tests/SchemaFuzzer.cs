@@ -1,0 +1,423 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+
+namespace McpToolContractTests;
+
+/// <summary>A generated set of tool arguments.</summary>
+/// <param name="Arguments">The value sent as <c>arguments</c> in <c>tools/call</c>.</param>
+/// <param name="ExpectValid">Whether the arguments satisfy the input schema.</param>
+/// <param name="Description">What the case exercises.</param>
+public sealed record FuzzCase(JsonNode? Arguments, bool ExpectValid, string Description);
+
+/// <summary>
+/// Generates tool arguments from a JSON Schema: values that satisfy it and values that are
+/// "slightly" invalid (a missing required property, a wrong type, an out-of-range number,
+/// an unknown enum member, an unexpected property, a null, a non-object payload).
+/// Every case is checked with the built-in validator, so <see cref="FuzzCase.ExpectValid"/> is reliable.
+/// Generation is deterministic for a given seed.
+/// </summary>
+public sealed class SchemaFuzzer
+{
+    private const int MaxDepth = 4;
+    private const string Alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-";
+    private readonly Random _random;
+
+    /// <summary>Initializes a new instance of the <see cref="SchemaFuzzer"/> class.</summary>
+    /// <param name="seed">Seed for reproducible generation.</param>
+    public SchemaFuzzer(int seed)
+    {
+        _random = new Random(seed);
+    }
+
+    /// <summary>Generates up to <paramref name="iterations"/> cases, alternating valid and invalid ones.</summary>
+    /// <param name="inputSchema">The tool's input schema.</param>
+    /// <param name="iterations">Number of cases to produce.</param>
+    /// <returns>The generated cases. Fewer are returned if the schema admits no invalid (or no valid) values.</returns>
+    public IReadOnlyList<FuzzCase> GenerateCases(JsonObject inputSchema, int iterations)
+    {
+        ArgumentNullException.ThrowIfNull(inputSchema);
+        ArgumentOutOfRangeException.ThrowIfNegative(iterations);
+
+        var cases = new List<FuzzCase>(iterations);
+        var validFailures = 0;
+        var invalidFailures = 0;
+        for (var attempt = 0; cases.Count < iterations && attempt < iterations * 20; attempt++)
+        {
+            var wantValid = (attempt % 2 == 0 && validFailures < iterations * 5) || invalidFailures >= iterations * 5;
+            var valid = GenerateValue(inputSchema, 0) as JsonObject ?? [];
+            if (wantValid)
+            {
+                if (JsonSchemaValidator.IsValid(valid, inputSchema))
+                {
+                    cases.Add(new FuzzCase(valid, true, "valid arguments"));
+                }
+                else
+                {
+                    validFailures++;
+                }
+
+                continue;
+            }
+
+            var (mutated, description) = Mutate(valid, inputSchema);
+            if (description is not null && !JsonSchemaValidator.IsValid(mutated, inputSchema))
+            {
+                cases.Add(new FuzzCase(mutated, false, description));
+            }
+            else
+            {
+                invalidFailures++;
+            }
+
+            if (validFailures >= iterations * 5 && invalidFailures >= iterations * 5)
+            {
+                break;
+            }
+        }
+
+        return cases;
+    }
+
+    /// <summary>Generates a single value that should satisfy <paramref name="schema"/>.</summary>
+    /// <param name="schema">The schema.</param>
+    /// <returns>The generated value.</returns>
+    public JsonNode? GenerateValid(JsonNode? schema) => GenerateValue(schema, 0);
+
+    private JsonNode? GenerateValue(JsonNode? schema, int depth)
+    {
+        if (schema is not JsonObject s)
+        {
+            return RandomString(0, 8);
+        }
+
+        if (s["enum"] is JsonArray choices && choices.Count > 0)
+        {
+            return choices[_random.Next(choices.Count)]?.DeepClone();
+        }
+
+        if (s.ContainsKey("const"))
+        {
+            return s["const"]?.DeepClone();
+        }
+
+        foreach (var combinator in new[] { "anyOf", "oneOf" })
+        {
+            if (s[combinator] is JsonArray branches && branches.Count > 0)
+            {
+                return GenerateValue(branches[_random.Next(branches.Count)], depth);
+            }
+        }
+
+        if (s["allOf"] is JsonArray all && all.Count > 0 && JsonSchemaValidator.TypeSet(s) is null && s["properties"] is null)
+        {
+            return GenerateValue(all[0], depth);
+        }
+
+        var types = JsonSchemaValidator.TypeSet(s);
+        string type;
+        if (types is null || types.Count == 0)
+        {
+            type = s["properties"] is not null || s["required"] is not null ? "object" : "string";
+        }
+        else
+        {
+            var nonNull = types.Where(t => t != "null").ToList();
+            type = nonNull.Count > 0 ? nonNull[_random.Next(nonNull.Count)] : "null";
+        }
+
+        return type switch
+        {
+            "string" => GenerateString(s),
+            "integer" => GenerateInteger(s),
+            "number" => GenerateNumber(s),
+            "boolean" => JsonValue.Create(_random.Next(2) == 0),
+            "array" => GenerateArray(s, depth),
+            "object" => GenerateObject(s, depth),
+            _ => null,
+        };
+    }
+
+    private JsonValue GenerateString(JsonObject s)
+    {
+        switch (Json.GetString(s, "format"))
+        {
+            case "date-time":
+                return JsonValue.Create(new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    .AddMinutes(_random.Next(5_000_000)).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture));
+            case "date":
+                return JsonValue.Create(new DateTime(2020, 1, 1).AddDays(_random.Next(3650)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            case "email":
+                return JsonValue.Create($"user{_random.Next(10_000)}@example.com");
+            case "uri":
+                return JsonValue.Create($"https://example.com/item/{_random.Next(10_000)}");
+            case "uuid":
+                var bytes = new byte[16];
+                _random.NextBytes(bytes);
+                return JsonValue.Create(new Guid(bytes).ToString());
+        }
+
+        var min = Json.TryGetInt(s["minLength"], out var minLength) ? Math.Max(0, minLength) : 0;
+        var max = Json.TryGetInt(s["maxLength"], out var maxLength) ? Math.Max(min, maxLength) : min + 12;
+        return JsonValue.Create(RandomString(min, Math.Min(max, min + 24)));
+    }
+
+    private string RandomString(int min, int max)
+    {
+        var length = _random.Next(min, max + 1);
+        return string.Create(length, _random, static (span, random) =>
+        {
+            for (var i = 0; i < span.Length; i++)
+            {
+                span[i] = Alphabet[random.Next(Alphabet.Length)];
+            }
+        });
+    }
+
+    private static (double Low, double High) Range(JsonObject s, double defaultSpan)
+    {
+        double? low = Json.TryGetNumber(s["minimum"], out var min) ? min : null;
+        double? high = Json.TryGetNumber(s["maximum"], out var max) ? max : null;
+        if (Json.TryGetNumber(s["exclusiveMinimum"], out var xmin))
+        {
+            low = Math.Max(low ?? double.MinValue, xmin + 1e-6);
+        }
+
+        if (Json.TryGetNumber(s["exclusiveMaximum"], out var xmax))
+        {
+            high = Math.Min(high ?? double.MaxValue, xmax - 1e-6);
+        }
+
+        var lo = low ?? (high.HasValue ? high.Value - defaultSpan : -defaultSpan / 2);
+        var hi = high ?? lo + defaultSpan;
+        return (lo, Math.Max(lo, hi));
+    }
+
+    private JsonValue GenerateInteger(JsonObject s)
+    {
+        var (low, high) = Range(s, 2000);
+        var lo = (long)Math.Ceiling(low);
+        var hi = (long)Math.Floor(high);
+        if (hi < lo)
+        {
+            hi = lo;
+        }
+
+        var value = _random.NextInt64(lo, hi + 1);
+        if (Json.TryGetNumber(s["multipleOf"], out var step) && step >= 1 && step == Math.Floor(step))
+        {
+            var m = (long)step;
+            var first = (long)Math.Ceiling(lo / (double)m) * m;
+            var last = (long)Math.Floor(hi / (double)m) * m;
+            value = last < first ? first : first + (m * _random.NextInt64(0, ((last - first) / m) + 1));
+        }
+
+        return JsonValue.Create(value);
+    }
+
+    private JsonValue GenerateNumber(JsonObject s)
+    {
+        var (low, high) = Range(s, 2000);
+        var value = Math.Round(low + (_random.NextDouble() * (high - low)), 3);
+        return JsonValue.Create(Math.Clamp(value, low, high));
+    }
+
+    private JsonArray GenerateArray(JsonObject s, int depth)
+    {
+        var min = Json.TryGetInt(s["minItems"], out var minItems) ? Math.Max(0, minItems) : 0;
+        var max = Json.TryGetInt(s["maxItems"], out var maxItems) ? Math.Max(min, maxItems) : min + 3;
+        var count = depth >= MaxDepth ? min : _random.Next(min, Math.Min(max, min + 3) + 1);
+        var array = new JsonArray();
+        var unique = Json.GetBool(s, "uniqueItems");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < count * 4 && array.Count < count; i++)
+        {
+            var item = GenerateValue(s["items"], depth + 1);
+            if (!unique || seen.Add(Json.Text(item)))
+            {
+                array.Add(item);
+            }
+        }
+
+        return array;
+    }
+
+    private JsonObject GenerateObject(JsonObject s, int depth)
+    {
+        var result = new JsonObject();
+        var required = (s["required"] as JsonArray ?? []).Select(r => Json.Text(r).Trim('"')).ToHashSet(StringComparer.Ordinal);
+        var properties = s["properties"] as JsonObject ?? [];
+        foreach (var (name, propertySchema) in properties)
+        {
+            if (required.Contains(name) || (depth < MaxDepth && _random.Next(2) == 0))
+            {
+                result[name] = GenerateValue(propertySchema, depth + 1);
+            }
+        }
+
+        foreach (var name in required.Where(r => !result.ContainsKey(r)))
+        {
+            result[name] = RandomString(1, 8);
+        }
+
+        return result;
+    }
+
+    private (JsonNode? Value, string? Description) Mutate(JsonObject valid, JsonObject schema)
+    {
+        var copy = (JsonObject)valid.DeepClone();
+        var slots = new List<(JsonObject Parent, JsonObject ParentSchema, string Name, JsonObject Schema, string Path)>();
+        CollectSlots(copy, schema, "", slots);
+
+        var strategies = new List<Func<(JsonNode?, string?)>>();
+        var requiredSlots = new List<(JsonObject Parent, string Name, string Path)>();
+        CollectRequired(copy, schema, "", requiredSlots);
+        if (requiredSlots.Count > 0)
+        {
+            strategies.Add(() =>
+            {
+                var (parent, name, path) = requiredSlots[_random.Next(requiredSlots.Count)];
+                parent.Remove(name);
+                return (copy, $"missing required property '{path}'");
+            });
+        }
+
+        foreach (var slot in slots)
+        {
+            var types = JsonSchemaValidator.TypeSet(slot.Schema);
+            if (types is not null)
+            {
+                strategies.Add(() =>
+                {
+                    JsonNode? wrong = types.Contains("string") ? JsonValue.Create(12345) : JsonValue.Create("not-a-" + types[0]);
+                    slot.Parent[slot.Name] = wrong;
+                    return (copy, $"wrong type for '{slot.Path}' ({Json.Kind(wrong)} instead of {string.Join("|", types)})");
+                });
+                if (!types.Contains("null"))
+                {
+                    strategies.Add(() =>
+                    {
+                        slot.Parent[slot.Name] = null;
+                        return (copy, $"null for non-nullable '{slot.Path}'");
+                    });
+                }
+
+                if (types.Contains("integer") && !types.Contains("number"))
+                {
+                    strategies.Add(() =>
+                    {
+                        slot.Parent[slot.Name] = 1.5;
+                        return (copy, $"fractional value for integer '{slot.Path}'");
+                    });
+                }
+            }
+
+            if (slot.Schema["enum"] is JsonArray)
+            {
+                strategies.Add(() =>
+                {
+                    slot.Parent[slot.Name] = "__not_in_enum__";
+                    return (copy, $"value outside enum for '{slot.Path}'");
+                });
+            }
+
+            if (Json.TryGetNumber(slot.Schema["maximum"], out var max))
+            {
+                strategies.Add(() =>
+                {
+                    slot.Parent[slot.Name] = Math.Floor(max) + 1;
+                    return (copy, $"'{slot.Path}' above maximum {max}");
+                });
+            }
+
+            if (Json.TryGetNumber(slot.Schema["minimum"], out var min))
+            {
+                strategies.Add(() =>
+                {
+                    slot.Parent[slot.Name] = Math.Ceiling(min) - 1;
+                    return (copy, $"'{slot.Path}' below minimum {min}");
+                });
+            }
+
+            if (Json.TryGetInt(slot.Schema["maxLength"], out var maxLength))
+            {
+                strategies.Add(() =>
+                {
+                    slot.Parent[slot.Name] = new string('x', maxLength + 1);
+                    return (copy, $"'{slot.Path}' longer than maxLength {maxLength}");
+                });
+            }
+
+            if (Json.TryGetInt(slot.Schema["minLength"], out var minLength) && minLength > 0)
+            {
+                strategies.Add(() =>
+                {
+                    slot.Parent[slot.Name] = new string('x', minLength - 1);
+                    return (copy, $"'{slot.Path}' shorter than minLength {minLength}");
+                });
+            }
+        }
+
+        if (schema["additionalProperties"] is JsonValue ap && ap.GetValueKind() == System.Text.Json.JsonValueKind.False)
+        {
+            strategies.Add(() =>
+            {
+                copy["__unexpected__"] = true;
+                return (copy, "unexpected extra property");
+            });
+        }
+
+        strategies.Add(() => (JsonValue.Create("not-an-object"), "arguments is a string instead of an object"));
+        strategies.Add(() => (new JsonArray(1, 2, 3), "arguments is an array instead of an object"));
+
+        return strategies[_random.Next(strategies.Count)]();
+    }
+
+    private static void CollectSlots(
+        JsonObject value,
+        JsonObject schema,
+        string prefix,
+        List<(JsonObject Parent, JsonObject ParentSchema, string Name, JsonObject Schema, string Path)> slots)
+    {
+        if (schema["properties"] is not JsonObject properties)
+        {
+            return;
+        }
+
+        foreach (var (name, child) in value.ToList())
+        {
+            if (properties[name] is not JsonObject childSchema)
+            {
+                continue;
+            }
+
+            var path = prefix.Length == 0 ? name : $"{prefix}.{name}";
+            slots.Add((value, schema, name, childSchema, path));
+            if (child is JsonObject nested)
+            {
+                CollectSlots(nested, childSchema, path, slots);
+            }
+        }
+    }
+
+    private static void CollectRequired(JsonObject value, JsonObject schema, string prefix, List<(JsonObject, string, string)> slots)
+    {
+        foreach (var name in (schema["required"] as JsonArray ?? []).Select(r => Json.Text(r).Trim('"')))
+        {
+            if (value.ContainsKey(name))
+            {
+                slots.Add((value, name, prefix.Length == 0 ? name : $"{prefix}.{name}"));
+            }
+        }
+
+        if (schema["properties"] is JsonObject properties)
+        {
+            foreach (var (name, child) in value.ToList())
+            {
+                if (child is JsonObject nested && properties[name] is JsonObject childSchema)
+                {
+                    CollectRequired(nested, childSchema, prefix.Length == 0 ? name : $"{prefix}.{name}", slots);
+                }
+            }
+        }
+    }
+}
