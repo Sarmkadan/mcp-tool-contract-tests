@@ -164,6 +164,7 @@ internal static class ConformanceChecklist
         await Run("errors.invalid-request", () => ExpectRawErrorAsync(
             server, "errors.invalid-request", JsonRpcErrorCodes.InvalidRequest, "{\"jsonrpc\":\"2.0\",\"id\":\"mcp-contract-invalid\",\"method\":42}",
             "\"mcp-contract-invalid\"", timeout, cancellationToken)).ConfigureAwait(false);
+        await Run("jsonrpc.batch", () => CheckBatchAsync(server, timeout, cancellationToken)).ConfigureAwait(false);
         await Run("cancellation", () => CheckCancellationAsync(server, options, timeout, cancellationToken)).ConfigureAwait(false);
         await Run("progress", () => CheckProgressAsync(server, options, timeout, cancellationToken)).ConfigureAwait(false);
         await Run("alive", async () =>
@@ -320,6 +321,31 @@ internal static class ConformanceChecklist
                 ? new ConformanceCheck(id, ConformanceStatus.Warning, $"no error response; expected {expectedCode}")
                 : Fail(id, "server stopped answering after the malformed message");
         }
+    }
+
+    private static async Task<ConformanceCheck> CheckBatchAsync(McpServerUnderTest server, TimeSpan timeout, CancellationToken ct)
+    {
+        const string id = "jsonrpc.batch";
+        BatchResponse batch;
+        try
+        {
+            batch = await server.SendBatchAsync([("ping", null), ("ping", null)], timeout, ct).ConfigureAwait(false);
+        }
+        catch (McpRequestTimeoutException)
+        {
+            return new ConformanceCheck(id, ConformanceStatus.Warning, "no response to a batch of two requests; batching is not supported or ignored");
+        }
+
+        if (!batch.AnsweredAsBatch)
+        {
+            return new ConformanceCheck(id, ConformanceStatus.Warning,
+                "answered a batch of two requests with separate lines; JSON-RPC expects the replies in one array");
+        }
+
+        var failed = batch.Responses.Where(r => !r.IsSuccess).Select(Describe).ToList();
+        return failed.Count == 0
+            ? Pass(id, "answered a batch of two requests with one array")
+            : new ConformanceCheck(id, ConformanceStatus.Warning, $"batch reply contained a bad response: {string.Join("; ", failed)}");
     }
 
     private static async Task<ConformanceCheck> CheckCancellationAsync(

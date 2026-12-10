@@ -14,7 +14,7 @@ internal sealed class McpSession : IAsyncDisposable
     private readonly StreamReader _reader;
     private readonly Stream _output;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonRpcResponse>> _pending = new();
+    private readonly ConcurrentDictionary<string, PendingRequest> _pending = new();
     private readonly List<JsonObject> _notifications = [];
     private readonly List<string> _violations = [];
     private readonly CancellationTokenSource _cts = new();
@@ -57,15 +57,50 @@ internal sealed class McpSession : IAsyncDisposable
         string method, JsonNode? parameters, CancellationToken cancellationToken)
     {
         var id = Interlocked.Increment(ref _nextId);
-        var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
-        if (parameters is not null)
+        var pending = Expect(id.ToString(System.Globalization.CultureInfo.InvariantCulture), method);
+        await WriteLineAsync(CreateRequest(id, method, parameters).ToJsonString(), cancellationToken).ConfigureAwait(false);
+        return (id, pending.Response);
+    }
+
+    /// <summary>
+    /// Sends several requests as one JSON array and waits until every response has arrived.
+    /// </summary>
+    /// <param name="requests">The method and parameters of each request, in send order.</param>
+    /// <param name="timeout">Time allowed for all responses together.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The responses in request order, and whether they all arrived inside one array.</returns>
+    public async Task<BatchResponse> BatchRequestAsync(
+        IReadOnlyList<(string Method, JsonNode? Parameters)> requests, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var batch = new JsonArray();
+        var pending = new List<PendingRequest>(requests.Count);
+        try
         {
-            message["params"] = parameters.DeepClone();
+            foreach (var (method, parameters) in requests)
+            {
+                var id = Interlocked.Increment(ref _nextId);
+                pending.Add(Expect(id.ToString(System.Globalization.CultureInfo.InvariantCulture), method));
+                batch.Add(CreateRequest(id, method, parameters));
+            }
+
+            await WriteLineAsync(batch.ToJsonString(), cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(pending.Select(p => p.Response)).WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new McpRequestTimeoutException(
+                $"No response to a batch of {requests.Count} requests within {timeout.TotalMilliseconds:0} ms.", ex);
+        }
+        finally
+        {
+            foreach (var p in pending)
+            {
+                _pending.TryRemove(new KeyValuePair<string, PendingRequest>(p.Key, p));
+            }
         }
 
-        var response = Expect(id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        await WriteLineAsync(message.ToJsonString(), cancellationToken).ConfigureAwait(false);
-        return (id, response);
+        var responses = pending.Select(p => p.Response.Result).ToList();
+        return new BatchResponse(responses, pending.All(p => p.ReplyInArray));
     }
 
     public async Task<JsonRpcResponse> RequestAsync(
@@ -91,16 +126,24 @@ internal sealed class McpSession : IAsyncDisposable
     }
 
     /// <summary>Registers interest in a response with the given id (its JSON text, e.g. <c>7</c> or <c>null</c>).</summary>
-    public Task<JsonRpcResponse> Expect(string key)
+    /// <param name="key">The id as JSON text. Must not already be waiting for a response.</param>
+    /// <param name="method">The method of the request, used in diagnostics.</param>
+    /// <returns>The pending request.</returns>
+    /// <exception cref="InvalidOperationException">Another request is already waiting under the same id.</exception>
+    public PendingRequest Expect(string key, string method)
     {
-        var tcs = new TaskCompletionSource<JsonRpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[key] = tcs;
-        if (_closed)
+        var pending = new PendingRequest(key, method);
+        if (!_pending.TryAdd(key, pending))
         {
-            tcs.TrySetException(new McpTransportClosedException());
+            throw new InvalidOperationException($"A request with id {key} is already waiting for a response; ids must be unique.");
         }
 
-        return tcs.Task;
+        if (_closed)
+        {
+            pending.Fail(new McpTransportClosedException());
+        }
+
+        return pending;
     }
 
     public void Forget(string key) => _pending.TryRemove(key, out _);
@@ -202,7 +245,7 @@ internal sealed class McpSession : IAsyncDisposable
                 {
                     foreach (var item in batch)
                     {
-                        await DispatchAsync(item).ConfigureAwait(false);
+                        await DispatchAsync(item, inArray: true).ConfigureAwait(false);
                     }
                 }
                 else
@@ -228,12 +271,12 @@ internal sealed class McpSession : IAsyncDisposable
             _closed = true;
             foreach (var pending in _pending.Values)
             {
-                pending.TrySetException(new McpTransportClosedException());
+                pending.Fail(new McpTransportClosedException());
             }
         }
     }
 
-    private async Task DispatchAsync(JsonNode? node)
+    private async Task DispatchAsync(JsonNode? node, bool inArray = false)
     {
         if (node is not JsonObject message)
         {
@@ -271,14 +314,71 @@ internal sealed class McpSession : IAsyncDisposable
         }
 
         var key = Json.Text(message["id"]);
-        if (_pending.TryRemove(key, out var tcs))
+        if (_pending.TryRemove(key, out var pending))
         {
-            tcs.TrySetResult(JsonRpcResponse.Parse(message));
+            pending.ReplyInArray = inArray;
+            pending.Complete(JsonRpcResponse.Parse(message));
+            return;
         }
-        else
+
+        var looseKey = LooseKey(key);
+        foreach (var (pendingKey, candidate) in _pending)
         {
-            AddViolation($"Response with unknown id {key}.");
+            if (LooseKey(pendingKey) != looseKey || !_pending.TryRemove(pendingKey, out _))
+            {
+                continue;
+            }
+
+            // The same number or string, written differently: the server changed the id it echoed.
+            AddViolation($"Response to '{candidate.Method}' (request id {candidate.Key}) carries id {key}; " +
+                "ids must be echoed unchanged, but this one changed its JSON type or form.");
+            candidate.ReplyInArray = inArray;
+            var parsed = JsonRpcResponse.Parse(message);
+            candidate.Complete(parsed.Problem is null
+                ? parsed with { Problem = $"the response id {key} does not match the request id {candidate.Key}" }
+                : parsed);
+            return;
         }
+
+        AddViolation($"Response with unknown id {key}.");
+    }
+
+    /// <summary>
+    /// Reduces an id's JSON text to the value it stands for, so that <c>5</c>, <c>5.0</c> and <c>"5"</c> compare equal.
+    /// Ids of other kinds keep their JSON text.
+    /// </summary>
+    private static string LooseKey(string idJson)
+    {
+        JsonNode? node;
+        try
+        {
+            node = JsonNode.Parse(idJson);
+        }
+        catch (JsonException)
+        {
+            return idJson;
+        }
+
+        return node is JsonValue value
+            ? value.GetValueKind() switch
+            {
+                JsonValueKind.Number => double.Parse(idJson, System.Globalization.CultureInfo.InvariantCulture)
+                    .ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+                JsonValueKind.String => value.GetValue<string>(),
+                _ => idJson,
+            }
+            : idJson;
+    }
+
+    private static JsonObject CreateRequest(long id, string method, JsonNode? parameters)
+    {
+        var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
+        if (parameters is not null)
+        {
+            message["params"] = parameters.DeepClone();
+        }
+
+        return message;
     }
 
     private async Task AnswerServerRequestAsync(JsonObject request, string method)
@@ -316,4 +416,30 @@ internal sealed class McpSession : IAsyncDisposable
     }
 
     private static string Truncate(string text) => text.Length <= 200 ? text : text[..200] + "...";
+}
+
+/// <summary>A request waiting for the response that carries the same id.</summary>
+internal sealed class PendingRequest
+{
+    private readonly TaskCompletionSource<JsonRpcResponse> _completion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public PendingRequest(string key, string method)
+    {
+        Key = key;
+        Method = method;
+    }
+
+    public string Key { get; }
+
+    public string Method { get; }
+
+    public Task<JsonRpcResponse> Response => _completion.Task;
+
+    /// <summary>Gets or sets a value indicating whether the response arrived inside a JSON array rather than as its own line.</summary>
+    public bool ReplyInArray { get; set; }
+
+    public void Complete(JsonRpcResponse response) => _completion.TrySetResult(response);
+
+    public void Fail(Exception exception) => _completion.TrySetException(exception);
 }

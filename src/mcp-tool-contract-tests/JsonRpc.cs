@@ -102,6 +102,13 @@ public sealed record JsonRpcResponse(JsonNode? Id, JsonNode? Result, JsonRpcErro
 }
 
 /// <summary>
+/// The outcome of <see cref="McpServerUnderTest.SendBatchAsync"/>.
+/// </summary>
+/// <param name="Responses">One response per request, in the order the requests were sent.</param>
+/// <param name="AnsweredAsBatch"><c>true</c> when every response arrived inside a single JSON array; <c>false</c> when any came as its own line.</param>
+public sealed record BatchResponse(IReadOnlyList<JsonRpcResponse> Responses, bool AnsweredAsBatch);
+
+/// <summary>
 /// Raised when the server violates the MCP or JSON-RPC protocol.
 /// </summary>
 public class McpProtocolException : Exception

@@ -131,6 +131,44 @@ internal sealed class FakeMcpServer
             ["error"] = new JsonObject { ["code"] = code, ["message"] = message },
         });
 
+        // A batch is answered with one array. Only ping is supported inside a batch, which is all the conformance check sends.
+        async Task AnswerBatch(string text)
+        {
+            JsonArray batch;
+            try
+            {
+                batch = JsonNode.Parse(text)!.AsArray();
+            }
+            catch (JsonException)
+            {
+                await Error(null, JsonRpcErrorCodes.ParseError, "Parse error");
+                return;
+            }
+
+            var replies = new JsonArray();
+            foreach (var item in batch)
+            {
+                if (item is not JsonObject request || request["id"] is not { } requestId)
+                {
+                    continue;
+                }
+
+                replies.Add(Json.GetString(request, "method") == "ping"
+                    ? new JsonObject { ["jsonrpc"] = "2.0", ["id"] = requestId.DeepClone(), ["result"] = new JsonObject() }
+                    : new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = requestId.DeepClone(),
+                        ["error"] = new JsonObject { ["code"] = JsonRpcErrorCodes.MethodNotFound, ["message"] = "Not supported in a batch" },
+                    });
+            }
+
+            if (replies.Count > 0)
+            {
+                await Write(replies);
+            }
+        }
+
         while (true)
         {
             var readTask = reader.ReadLineAsync(cancellationToken).AsTask();
@@ -145,6 +183,12 @@ internal sealed class FakeMcpServer
             if (line is null)
             {
                 return;
+            }
+
+            if (line.TrimStart().StartsWith('['))
+            {
+                await AnswerBatch(line);
+                continue;
             }
 
             JsonObject? message;

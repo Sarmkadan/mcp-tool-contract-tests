@@ -297,10 +297,31 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             throw new ArgumentException("Raw messages must be a single line.", nameof(line));
         }
 
-        var pending = Session.Expect(expectedId);
+        var pending = Session.Expect(expectedId, "raw message");
         await Session.WriteLineAsync(line, cancellationToken).ConfigureAwait(false);
-        return await Session.AwaitAsync(expectedId, "raw message", pending, timeout ?? Options.RequestTimeout, cancellationToken)
+        return await Session.AwaitAsync(expectedId, "raw message", pending.Response, timeout ?? Options.RequestTimeout, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Sends several requests in one JSON array, as JSON-RPC batching allows, and waits for every response.
+    /// </summary>
+    /// <param name="requests">The method and parameters of each request, in the order they are sent. Must not be empty.</param>
+    /// <param name="timeout">Time allowed for all responses together; defaults to <see cref="McpServerOptions.RequestTimeout"/>.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The responses in request order, and whether the server answered with a single array.</returns>
+    /// <exception cref="ArgumentException"><paramref name="requests"/> is empty.</exception>
+    /// <exception cref="McpRequestTimeoutException">Not every response arrived within <paramref name="timeout"/>.</exception>
+    public Task<BatchResponse> SendBatchAsync(
+        IReadOnlyList<(string Method, JsonNode? Parameters)> requests, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0)
+        {
+            throw new ArgumentException("A batch needs at least one request.", nameof(requests));
+        }
+
+        return Session.BatchRequestAsync(requests, timeout ?? Options.RequestTimeout, cancellationToken);
     }
 
     /// <summary>Lists every tool, following pagination cursors.</summary>
