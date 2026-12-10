@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/mcp-tool-contract-tests/">
+    <Project Path="src/mcp-tool-contract-tests/McpToolContractTests.csproj" />
+  </Folder>
+  <Folder Name="/src/mcp-contract-cli/">
+    <Project Path="src/mcp-contract-cli/McpContract.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/mcp-tool-contract-tests.Tests/">
+    <Project Path="tests/mcp-tool-contract-tests.Tests/McpToolContractTests.Tests.csproj" />
+  </Folder>
+</Solution>
