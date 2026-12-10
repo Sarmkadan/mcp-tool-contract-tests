@@ -124,6 +124,8 @@ public static class ContractVerifier
 
     private sealed class SchemaDiff(List<ContractChange> changes, bool isOutput)
     {
+        private static readonly string[] CompositeKeywords = ["anyOf", "oneOf", "allOf"];
+
         public void Compare(string path, JsonNode? before, JsonNode? after)
         {
             if (before is null && after is null)
@@ -143,7 +145,7 @@ public static class ContractVerifier
                 return;
             }
 
-            if (before is not JsonObject b || after is not JsonObject c)
+            if (before is not JsonObject bRaw || after is not JsonObject cRaw)
             {
                 if (!JsonNode.DeepEquals(before, after))
                 {
@@ -154,6 +156,8 @@ public static class ContractVerifier
                 return;
             }
 
+            var b = Simplify(bRaw);
+            var c = Simplify(cRaw);
             CompareTypes(path, b, c);
             CompareEnum(path, b, c);
             CompareBounds(path, b, c);
@@ -180,15 +184,93 @@ public static class ContractVerifier
                 Compare($"{path}/items", b["items"], c["items"]);
             }
 
-            foreach (var combinator in new[] { "anyOf", "oneOf", "allOf" })
+            foreach (var keyword in CompositeKeywords)
             {
-                if (!JsonNode.DeepEquals(b[combinator], c[combinator]))
+                CompareBranches(path, keyword, b[keyword] as JsonArray, c[keyword] as JsonArray);
+            }
+        }
+
+        /// <summary>
+        /// Matches the branches of one composite keyword. Branches are paired by normalised text first,
+        /// then by type set; paired branches are compared recursively. Unpaired branches are added or removed.
+        /// For anyOf and oneOf an added branch loosens the schema and a removed one tightens it; allOf
+        /// is a conjunction, so the directions are reversed.
+        /// </summary>
+        private void CompareBranches(string path, string keyword, JsonArray? before, JsonArray? after)
+        {
+            if (JsonNode.DeepEquals(before, after))
+            {
+                return;
+            }
+
+            var befores = ToBranches(before);
+            var afters = ToBranches(after);
+            var pairs = new List<(Branch Before, Branch After)>();
+
+            foreach (var branch in befores.ToList())
+            {
+                var match = afters.FirstOrDefault(a => a.Text == branch.Text);
+                if (match is not null)
                 {
-                    changes.Add(new ContractChange(ChangeSeverity.Breaking, $"{path}/{combinator}",
-                        $"{combinator} changed; composite schemas are compared conservatively"));
+                    befores.Remove(branch);
+                    afters.Remove(match);
+                }
+            }
+
+            foreach (var branch in befores.ToList())
+            {
+                var match = branch.TypeKey is null ? null : afters.FirstOrDefault(a => a.TypeKey == branch.TypeKey);
+                if (match is not null)
+                {
+                    pairs.Add((branch, match));
+                    befores.Remove(branch);
+                    afters.Remove(match);
+                }
+            }
+
+            foreach (var (previous, current) in pairs)
+            {
+                Compare($"{path}/{keyword}/{current.Index}", previous.Node, current.Node);
+            }
+
+            var removedTightens = keyword != "allOf";
+            foreach (var branch in befores)
+            {
+                var branchPath = $"{path}/{keyword}/{branch.Index}";
+                if (removedTightens)
+                {
+                    Tighten(branchPath, $"{keyword} branch removed");
+                }
+                else
+                {
+                    Loosen(branchPath, $"{keyword} branch removed");
+                }
+            }
+
+            foreach (var branch in afters)
+            {
+                var branchPath = $"{path}/{keyword}/{branch.Index}";
+                if (removedTightens)
+                {
+                    Loosen(branchPath, $"{keyword} branch added");
+                }
+                else
+                {
+                    Tighten(branchPath, $"{keyword} branch added");
                 }
             }
         }
+
+        private static List<Branch> ToBranches(JsonArray? branches)
+            => (branches ?? []).Select((node, index) => new Branch(
+                index,
+                node,
+                JsonSchemaNormalizer.Normalize(node)?.ToJsonString() ?? "null",
+                node is JsonObject o && JsonSchemaValidator.TypeSet(o) is { } types
+                    ? string.Join("|", types.Order(StringComparer.Ordinal))
+                    : null)).ToList();
+
+        private sealed record Branch(int Index, JsonNode? Node, string Text, string? TypeKey);
 
         private void CompareTypes(string path, JsonObject b, JsonObject c)
         {
@@ -397,6 +479,72 @@ public static class ContractVerifier
             {
                 Loosen(path, "additional properties are now allowed");
             }
+        }
+
+        /// <summary>
+        /// Rewrites a schema into an equivalent form. A single-branch composite becomes its branch, and
+        /// <c>anyOf: [T, {"type":"null"}]</c> becomes <c>type: [T..., "null"]</c>. Sibling keywords are kept
+        /// unless they conflict with the rewritten branch, in which case the schema is returned unchanged.
+        /// </summary>
+        private static JsonObject Simplify(JsonObject schema)
+        {
+            foreach (var keyword in CompositeKeywords)
+            {
+                if (schema[keyword] is JsonArray { Count: 1 } single
+                    && single[0] is JsonObject inner
+                    && TryMerge(inner, schema, keyword) is { } unwrapped)
+                {
+                    return Simplify(unwrapped);
+                }
+            }
+
+            if (schema["anyOf"] is JsonArray { Count: 2 } pair
+                && pair[0] is JsonObject first && pair[1] is JsonObject second
+                && (IsNullType(first) ? second : IsNullType(second) ? first : null) is { } value
+                && JsonSchemaValidator.TypeSet(value) is { } types
+                && !types.Contains("null")
+                && !value.ContainsKey("enum") && !value.ContainsKey("const"))
+            {
+                var nullable = (JsonObject)value.DeepClone();
+                nullable["type"] = new JsonArray([.. types.Select(t => JsonValue.Create(t)), JsonValue.Create("null")]);
+                if (TryMerge(nullable, schema, "anyOf") is { } folded)
+                {
+                    return Simplify(folded);
+                }
+            }
+
+            return schema;
+        }
+
+        private static bool IsNullType(JsonObject schema)
+            => schema.Count == 1 && JsonSchemaValidator.TypeSet(schema) is { Count: 1 } types && types[0] == "null";
+
+        /// <summary>Copies <paramref name="inner"/> and adds the keys of <paramref name="outer"/> except <paramref name="omitted"/>.</summary>
+        /// <returns>The merged schema, or <c>null</c> when a shared key has different values.</returns>
+        private static JsonObject? TryMerge(JsonObject inner, JsonObject outer, string omitted)
+        {
+            var merged = (JsonObject)inner.DeepClone();
+            foreach (var (key, value) in outer)
+            {
+                if (key == omitted)
+                {
+                    continue;
+                }
+
+                if (merged[key] is { } existing)
+                {
+                    if (!JsonNode.DeepEquals(existing, value))
+                    {
+                        return null;
+                    }
+                }
+                else
+                {
+                    merged[key] = value?.DeepClone();
+                }
+            }
+
+            return merged;
         }
 
         private static bool IsFalse(JsonNode? node)

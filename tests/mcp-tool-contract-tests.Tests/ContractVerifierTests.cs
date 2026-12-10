@@ -125,6 +125,50 @@ public class ContractVerifierTests
     }
 
     [Fact]
+    public void AddedAnyOfBranch_IsAdditiveForInput()
+    {
+        var report = Diff("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""",
+                          """{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"boolean"}]}""");
+
+        Assert.False(report.HasBreakingChanges);
+        Assert.Equal("tools/t/inputSchema/anyOf/2", Assert.Single(report.Additive).Path);
+    }
+
+    [Fact]
+    public void RemovedAnyOfBranch_IsBreakingForInput_AndAdditiveForOutput()
+    {
+        const string withBoolean = """{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"boolean"}]}""";
+        const string withoutBoolean = """{"anyOf":[{"type":"string"},{"type":"integer"}]}""";
+
+        Assert.True(Diff(withBoolean, withoutBoolean).HasBreakingChanges);
+
+        var output = ContractVerifier.Compare(
+            Schema("""{"type":"object"}""", withBoolean),
+            Schema("""{"type":"object"}""", withoutBoolean));
+        Assert.False(output.HasBreakingChanges);
+        Assert.Contains(output.Additive, c => c.Path == "tools/t/outputSchema/anyOf/2");
+    }
+
+    [Fact]
+    public void ReorderedAnyOfBranches_AreNotAChange()
+    {
+        var report = Diff("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""",
+                          """{"anyOf":[{"type":"integer"},{"type":"string"}]}""");
+
+        Assert.Empty(report.Changes);
+    }
+
+    [Fact]
+    public void NullableTypeArray_IsEquivalentToAnyOfWithNullBranch()
+    {
+        const string typeArray = """{"type":"object","properties":{"x":{"type":["string","null"]}}}""";
+        const string anyOf = """{"type":"object","properties":{"x":{"anyOf":[{"type":"string"},{"type":"null"}]}}}""";
+
+        Assert.Empty(Diff(typeArray, anyOf).Changes);
+        Assert.Empty(Diff(anyOf, typeArray).Changes);
+    }
+
+    [Fact]
     public void DescriptionChange_IsInformational()
     {
         var before = FakeMcpServer.Tool("a", "{}");
