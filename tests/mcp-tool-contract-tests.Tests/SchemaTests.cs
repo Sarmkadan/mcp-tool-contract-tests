@@ -86,6 +86,139 @@ public class SchemaTests
     }
 
     [Fact]
+    public void Normalize_DropsDollarSchemaOnlyAtAnyDepth()
+    {
+        var schema = JsonNode.Parse("""{"$schema":"a","$ref":"#/x","properties":{"p":{"$schema":"b","items":{"$schema":"c","type":"string"}}},"anyOf":[{"$schema":"d"}]}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(schema)!.ToJsonString();
+
+        Assert.Equal("""{"$ref":"#/x","anyOf":[{}],"properties":{"p":{"items":{"type":"string"}}}}""", normalized);
+    }
+
+    [Fact]
+    public void Normalize_TypeArray_SingleElementCollapses_MultiSorted()
+    {
+        var schema = JsonNode.Parse("""{"properties":{"one":{"type":["string"]},"many":{"type":["string","null","integer","string"]}}}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(schema)!.ToJsonString();
+
+        Assert.Equal("""{"properties":{"many":{"type":["integer","null","string"]},"one":{"type":"string"}}}""", normalized);
+    }
+
+    [Fact]
+    public void Normalize_EnumWithMixedTypes_SortedByJsonText_AndDeduped()
+    {
+        var schema = JsonNode.Parse("""{"enum":["b",1,null,"a","a"]}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(schema)!.ToJsonString();
+
+        Assert.Equal("""{"enum":["a","b",1,null]}""", normalized);
+    }
+
+    [Fact]
+    public void Normalize_DefsAndPatternProperties_AreSorted()
+    {
+        var schema = JsonNode.Parse("""{"$defs":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"patternProperties":{"^z":{"type":"string"},"^a":{}}}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(schema)!.ToJsonString();
+
+        Assert.Equal("""{"$defs":{"alpha":{"type":"integer"},"zeta":{"type":"string"}},"patternProperties":{"^a":{},"^z":{"type":"string"}}}""", normalized);
+    }
+
+    [Fact]
+    public void Normalize_AnyOfBranchOrder_IsPreserved()
+    {
+        var forward = JsonNode.Parse("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""");
+        var reversed = JsonNode.Parse("""{"anyOf":[{"type":"integer"},{"type":"string"}]}""");
+
+        var normalized = JsonSchemaNormalizer.Normalize(forward)!.ToJsonString();
+
+        Assert.Equal("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""", normalized);
+        Assert.NotEqual(normalized, JsonSchemaNormalizer.Normalize(reversed)!.ToJsonString());
+    }
+
+    [Fact]
+    public void Normalize_Null_ReturnsNull()
+    {
+        Assert.Null(JsonSchemaNormalizer.Normalize(null));
+    }
+
+    [Fact]
+    public void Snapshot_Prompts_ArgumentsSortedAndReduced()
+    {
+        var prompt = JsonNode.Parse("""{"name":"greet","description":"Says hi","arguments":[{"name":"who","description":"Target","required":true,"hint":"x"},{"name":"formal"},{"name":"academic","required":false}]}""")!.AsObject();
+
+        var snapshot = ToolSchemaSnapshot.Create(null, [], [prompt], []);
+
+        Assert.Equal(
+            """{"description":"Says hi","arguments":[{"name":"academic","description":null,"required":false},{"name":"formal","description":null,"required":false},{"name":"who","description":"Target","required":true}]}""",
+            snapshot.Prompts["greet"].ToJsonString());
+    }
+
+    [Fact]
+    public void Snapshot_Resources_KeyedByUri_AndDuplicateUriThrows()
+    {
+        var b = JsonNode.Parse("""{"uri":"file:///b.txt","name":"b","description":"B","mimeType":"text/plain","size":12}""")!.AsObject();
+        var a = JsonNode.Parse("""{"uri":"file:///a.txt","name":"a","mimeType":"text/markdown"}""")!.AsObject();
+
+        var snapshot = ToolSchemaSnapshot.Create(null, [], [], [b, a]);
+
+        Assert.Equal(["file:///a.txt", "file:///b.txt"], snapshot.Resources.Keys);
+        Assert.Equal("""{"name":"b","description":"B","mimeType":"text/plain"}""", snapshot.Resources["file:///b.txt"].ToJsonString());
+        Assert.Throws<McpProtocolException>(() => ToolSchemaSnapshot.Create(null, [], [], [b, a, b]));
+    }
+
+    [Fact]
+    public void Snapshot_ToolWithoutName_ThrowsMcpProtocolException()
+    {
+        var tool = JsonNode.Parse("""{"description":"no name","inputSchema":{"type":"object"}}""")!.AsObject();
+
+        Assert.Throws<McpProtocolException>(() => ToolSchemaSnapshot.Create(null, [tool], [], []));
+    }
+
+    [Theory]
+    [InlineData("""{"tools":{}}""")]
+    [InlineData("""{"formatVersion":2}""")]
+    [InlineData("""{"formatVersion":"1"}""")]
+    public void Snapshot_Parse_FormatVersionMissing_Or_TooNew_Throws(string json)
+    {
+        Assert.Throws<FormatException>(() => ToolSchemaSnapshot.Parse(json));
+    }
+
+    [Fact]
+    public void Snapshot_ToJson_HasNoCarriageReturns_AndEndsWithoutBom()
+    {
+        var tool = new JsonObject
+        {
+            ["name"] = "crlf",
+            ["description"] = "first\r\nsecond\r",
+            ["inputSchema"] = new JsonObject { ["type"] = "object" },
+        };
+
+        var json = ToolSchemaSnapshot.Create(null, [tool], [], []).ToJson();
+
+        Assert.DoesNotContain('\r', json);
+        Assert.DoesNotContain('\uFEFF', json);
+        Assert.StartsWith("{", json, StringComparison.Ordinal);
+        Assert.EndsWith("}", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Snapshot_ToJson_IsStableAcrossInsertionOrder()
+    {
+        var alpha = FakeMcpServer.Tool("alpha", "{}");
+        var beta = FakeMcpServer.Tool("beta", """{"x":{"type":"string"}}""");
+        var search = FakeMcpServer.SearchTool();
+        var prompt = JsonNode.Parse("""{"name":"p","arguments":[{"name":"b"},{"name":"a"}]}""")!.AsObject();
+        var resource = JsonNode.Parse("""{"uri":"u:1","name":"r"}""")!.AsObject();
+
+        var forward = ToolSchemaSnapshot.Create("srv", [alpha, beta, search], [prompt], [resource]).ToJson();
+        var reversed = ToolSchemaSnapshot.Create("srv", [search, beta, alpha], [prompt], [resource]).ToJson();
+
+        Assert.Equal(forward, reversed);
+    }
+
+    [Fact]
     public void Pattern_Digits_DoNotMatchUnicodeDigits()
     {
         var schema = JsonNode.Parse("""{"type":"string","pattern":"^\\d{4}$"}""");
