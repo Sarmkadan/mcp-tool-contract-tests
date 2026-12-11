@@ -68,6 +68,25 @@ public sealed class CliTests : IDisposable
     }
 
     [Fact]
+    public async Task Run_ServerThatCrashesOnStart_PrintsStderrReason()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        using var err = new StringWriter();
+
+        var code = await ContractCommand.RunAsync(
+            ["snapshot", "--", "/bin/sh", "-c", "echo \"Error: Cannot find module 'zod'\" >&2; exit 1"],
+            TextWriter.Null, err, CancellationToken.None);
+
+        Assert.Equal(ContractCommand.StartFailure, code);
+        Assert.Contains("Cannot find module 'zod'", err.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Exit code: 1", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Run_MissingExecutable_ReturnsStartFailure()
     {
         using var err = new StringWriter();

@@ -75,7 +75,7 @@ public sealed class ContractVerificationOptions
 /// </summary>
 public sealed class McpServerUnderTest : IAsyncDisposable
 {
-    private const int StderrTailLength = 64 * 1024;
+    private const int MaxStderrInMessage = 4 * 1024;
     private static readonly TimeSpan ExitObservationTimeout = TimeSpan.FromSeconds(1);
 
     private readonly Func<ValueTask> _shutdown;
@@ -122,8 +122,8 @@ public sealed class McpServerUnderTest : IAsyncDisposable
     public IReadOnlyList<string> ProtocolViolations => Session.ProtocolViolations;
 
     /// <summary>
-    /// Gets the last 64 KB (65,536 characters) of what a child process wrote to stderr; older output is
-    /// discarded and the tail may begin mid-line. Empty for in-process servers.
+    /// Gets what a child process wrote to stderr: its first 16 KB and last 48 KB, with an omission marker
+    /// between them when output was dropped. The tail may begin mid-line. Empty for in-process servers.
     /// </summary>
     public string StandardError => _stderr();
 
@@ -248,22 +248,12 @@ public sealed class McpServerUnderTest : IAsyncDisposable
         startInfo.RedirectStandardError = true;
 
         var process = new Process { StartInfo = startInfo };
-        var stderr = new StringBuilder();
+        var stderr = new StderrCapture();
         process.ErrorDataReceived += (_, e) =>
         {
-            if (e.Data is null)
+            if (e.Data is not null)
             {
-                return;
-            }
-
-            lock (stderr)
-            {
-                // Trim in batches so that appending stays cheap while the buffer never holds more than twice the tail.
-                stderr.Append(e.Data).Append('\n');
-                if (stderr.Length > 2 * StderrTailLength)
-                {
-                    stderr.Remove(0, stderr.Length - StderrTailLength);
-                }
+                stderr.Append(e.Data);
             }
         };
 
@@ -341,17 +331,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             }
         }
 
-        string ReadStderr()
-        {
-            lock (stderr)
-            {
-                return stderr.Length > StderrTailLength
-                    ? stderr.ToString(stderr.Length - StderrTailLength, StderrTailLength)
-                    : stderr.ToString();
-            }
-        }
-
-        var sut = new McpServerUnderTest(session, options, Shutdown, ReadStderr, () => null, ObserveExitAsync, ObserveExit);
+        var sut = new McpServerUnderTest(session, options, Shutdown, () => stderr.ToString(), () => null, ObserveExitAsync, ObserveExit);
         return await sut.InitializeOrDisposeAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -642,11 +622,58 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             await InitializeAsync(cancellationToken).ConfigureAwait(false);
             return this;
         }
+        catch (McpProtocolException ex)
+        {
+            // Dispose first: the stderr, fault and exit code are only complete once the server has stopped.
+            await DisposeAsync().ConfigureAwait(false);
+            var details = DescribeStartFailure();
+            if (details is null)
+            {
+                throw;
+            }
+
+            throw WithDiagnostics(ex, details);
+        }
         catch
         {
             await DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>Lists what the server left behind (stderr, in-process fault, exit code), or <c>null</c> when there is none.</summary>
+    private string? DescribeStartFailure()
+    {
+        var builder = new StringBuilder();
+        var stderr = StandardError;
+        if (stderr.Length > 0)
+        {
+            var tail = stderr.Length > MaxStderrInMessage ? stderr[^MaxStderrInMessage..] : stderr;
+            builder.Append("\nServer stderr (last lines):\n").Append(tail.TrimEnd('\n'));
+        }
+
+        if (ServerFault is { } fault)
+        {
+            builder.Append("\nServer fault: ").Append(fault.GetType().Name).Append(": ").Append(fault.Message);
+        }
+
+        if (ExitCode is { } exitCode)
+        {
+            builder.Append("\nExit code: ").Append(exitCode);
+        }
+
+        return builder.Length == 0 ? null : builder.ToString();
+    }
+
+    private static McpProtocolException WithDiagnostics(McpProtocolException original, string details)
+    {
+        var message = original.Message + details;
+        return original switch
+        {
+            McpTransportClosedException => new McpTransportClosedException(message, original),
+            McpRequestTimeoutException => new McpRequestTimeoutException(message, original),
+            _ => new McpProtocolException(message, original),
+        };
     }
 
     private async Task<IReadOnlyList<JsonObject>> ListAllAsync(string capability, string method, CancellationToken cancellationToken)

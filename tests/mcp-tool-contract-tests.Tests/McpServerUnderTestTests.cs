@@ -177,6 +177,32 @@ public sealed class McpServerUnderTestTests : IDisposable
     }
 
     [Fact]
+    public async Task StartAsync_ChildProcessThatPrintsErrorAndExits_MessageContainsStderrAndExitCode()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        var ex = await Assert.ThrowsAsync<McpTransportClosedException>(
+            () => McpServerUnderTest.StartAsync("/bin/sh", ["-c", "echo 'boom: missing module' >&2; exit 7"]));
+
+        Assert.Contains("boom: missing module", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Exit code: 7", ex.Message, StringComparison.Ordinal);
+        Assert.IsType<McpTransportClosedException>(ex.InnerException);
+    }
+
+    [Fact]
+    public async Task StartAsync_InProcessServerThatThrows_MessageContainsFault()
+    {
+        static Task Throwing(Stream input, Stream output, CancellationToken ct) => throw new InvalidOperationException("bad config");
+
+        var ex = await Assert.ThrowsAsync<McpTransportClosedException>(() => McpServerUnderTest.StartAsync(Throwing));
+
+        Assert.Contains("Server fault: InvalidOperationException: bad config", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task StartAsync_MissingExecutable_ThrowsMcpServerStartException()
     {
         var ex = await Assert.ThrowsAsync<McpServerStartException>(
@@ -228,7 +254,7 @@ public sealed class McpServerUnderTestTests : IDisposable
         await server.DisposeAsync();
 
         Assert.Equal("echo", Assert.Single(tools)["name"]!.GetValue<string>());
-        Assert.True(server.StandardError.Length <= 64 * 1024);
+        Assert.True(server.StandardError.Length < 70 * 1024);
         Assert.EndsWith("last stderr line\n", server.StandardError, StringComparison.Ordinal);
     }
 
