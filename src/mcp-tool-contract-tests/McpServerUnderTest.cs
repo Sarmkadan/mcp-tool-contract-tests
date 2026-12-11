@@ -40,15 +40,26 @@ public sealed class ContractVerificationOptions
 
     /// <summary>
     /// Gets or sets a value indicating whether to overwrite the snapshot with the current contract.
-    /// Defaults to <c>true</c> when the <c>MCP_CONTRACT_UPDATE</c> environment variable is <c>1</c> or <c>true</c>.
+    /// Defaults to <c>true</c> when the <c>MCP_CONTRACT_UPDATE</c> environment variable is <c>1</c>, <c>true</c>, <c>yes</c> or <c>on</c>
+    /// (surrounding whitespace is ignored and the comparison is case-insensitive).
     /// </summary>
-    public bool UpdateSnapshot { get; set; } = Environment.GetEnvironmentVariable("MCP_CONTRACT_UPDATE") is "1" or "true";
+    public bool UpdateSnapshot { get; set; } = IsTruthy(Environment.GetEnvironmentVariable("MCP_CONTRACT_UPDATE"));
 
     /// <summary>Gets or sets a value indicating whether breaking changes raise <see cref="ContractViolationException"/>.</summary>
     public bool ThrowOnBreakingChanges { get; set; } = true;
 
     /// <summary>Gets or sets an optional sink for warnings about additive changes.</summary>
     public Action<string>? Output { get; set; }
+
+    internal static bool IsTruthy(string? value)
+    {
+        var trimmed = value?.Trim();
+        return trimmed is not null && (
+            trimmed.Equals("1", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("on", StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 /// <summary>

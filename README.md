@@ -66,7 +66,7 @@ public class MyServerContractTests
 }
 ```
 
-Commit the snapshot file. To accept an intentional change, run the tests with `MCP_CONTRACT_UPDATE=1` (or set `ContractVerificationOptions.UpdateSnapshot`) and review the diff.
+Commit the snapshot file. To accept an intentional change, run the tests with `MCP_CONTRACT_UPDATE=1` (`true`, `yes` and `on` also work, case-insensitively; or set `ContractVerificationOptions.UpdateSnapshot`) and review the diff.
 
 ### CLI
 
