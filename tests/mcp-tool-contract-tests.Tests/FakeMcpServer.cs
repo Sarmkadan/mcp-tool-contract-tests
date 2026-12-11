@@ -105,6 +105,7 @@ internal sealed class FakeMcpServer
     {
         var writeLock = new SemaphoreSlim(1, 1);
         var inflight = new ConcurrentDictionary<string, CancellationTokenSource>();
+        var running = new ConcurrentDictionary<string, Task>();
         var crashed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var reader = new StreamReader(input, new UTF8Encoding(false));
 
@@ -172,7 +173,7 @@ internal sealed class FakeMcpServer
         while (true)
         {
             var readTask = reader.ReadLineAsync(cancellationToken).AsTask();
-            var finished = await Task.WhenAny(readTask, crashed.Task);
+            var finished = await Task.WhenAny(crashed.Task, readTask);
             if (finished == crashed.Task)
             {
                 output.Dispose();
@@ -226,9 +227,18 @@ internal sealed class FakeMcpServer
             var parameters = message["params"] as JsonObject;
             if (id is null)
             {
-                if (method == "notifications/cancelled" && inflight.TryRemove(parameters?["requestId"]?.ToJsonString() ?? "", out var cts))
+                if (method == "notifications/cancelled")
                 {
-                    await cts.CancelAsync();
+                    var cancelledKey = parameters?["requestId"]?.ToJsonString() ?? "";
+                    if (inflight.TryRemove(cancelledKey, out var cts))
+                    {
+                        await cts.CancelAsync();
+                        // Let the cancelled handler settle before the next message is read, so a crash it causes is seen first.
+                        if (running.TryRemove(cancelledKey, out var handler))
+                        {
+                            await Task.WhenAny(handler);
+                        }
+                    }
                 }
 
                 continue;
@@ -316,7 +326,7 @@ internal sealed class FakeMcpServer
                             }),
                         callCts.Token);
                     var requestId = id.DeepClone();
-                    _ = Task.Run(async () =>
+                    running[key] = Task.Run(async () =>
                     {
                         try
                         {
