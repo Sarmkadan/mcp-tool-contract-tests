@@ -195,8 +195,16 @@ public sealed class McpServerUnderTest : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(arguments);
-        var startInfo = new ProcessStartInfo(command);
-        foreach (var argument in arguments)
+        var argumentList = arguments.ToList();
+        var resolved = CommandResolver.Resolve(
+            command,
+            argumentList,
+            OperatingSystem.IsWindows(),
+            Environment.GetEnvironmentVariable("PATH"),
+            Environment.GetEnvironmentVariable("PATHEXT"),
+            File.Exists);
+        var startInfo = new ProcessStartInfo(resolved);
+        foreach (var argument in argumentList)
         {
             startInfo.ArgumentList.Add(argument);
         }

@@ -75,6 +75,8 @@ mcp-contract verify --snapshots contracts --fuzz 25 -- node dist/server.js
 mcp-contract snapshot --out contracts/mcp-contract.snapshot.json -- uvx my-mcp-server
 ```
 
+On Windows, `npx`, `npm`, `pnpm` and `yarn` are `.cmd` shims. The CLI resolves the command through `PATH` and `PATHEXT`, so `-- npx -y <package>` works as it does in a terminal. Because cmd.exe re-parses batch-file arguments, the run fails before starting when the shim is a `.cmd`/`.bat` file and an argument contains `"`, `&`, `|`, `<`, `>`, `^`, `%` or a line break. Pass such values through an `.exe` launcher (for example `node` with the script path) instead.
+
 `-h` / `--help` prints the usage and exits `0`; `--version` prints the version and exits `0`.
 
 Exit codes: `0` pass, `1` contract failure, `2` usage error (also a snapshot that cannot be read, parsed or written), `3` the server could not be started, `130` cancelled (Ctrl+C or a CI job cancel). `--strict` also treats warnings as failures.
