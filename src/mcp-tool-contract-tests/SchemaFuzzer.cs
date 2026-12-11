@@ -284,27 +284,42 @@ public sealed class SchemaFuzzer
 
     private JsonValue GenerateString(JsonObject s)
     {
-        switch (Json.GetString(s, "format"))
+        // The validator does not check "format", so a formatted value is only used when it also meets the length bounds.
+        if (FormattedString(Json.GetString(s, "format")) is { } formatted && FitsLength(formatted, s))
         {
-            case "date-time":
-                return JsonValue.Create(new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
-                    .AddMinutes(_random.Next(5_000_000)).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture));
-            case "date":
-                return JsonValue.Create(new DateTime(2020, 1, 1).AddDays(_random.Next(3650)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
-            case "email":
-                return JsonValue.Create($"user{_random.Next(10_000)}@example.com");
-            case "uri":
-                return JsonValue.Create($"https://example.com/item/{_random.Next(10_000)}");
-            case "uuid":
-                var bytes = new byte[16];
-                _random.NextBytes(bytes);
-                return JsonValue.Create(new Guid(bytes).ToString());
+            return JsonValue.Create(formatted)!;
         }
 
         var min = Math.Min(Json.TryGetInt(s["minLength"], out var minLength) ? Math.Max(0, minLength) : 0, GeneratedSizeCap);
         var max = Math.Min(Json.TryGetInt(s["maxLength"], out var maxLength) ? Math.Max(min, maxLength) : min + 12, GeneratedSizeCap);
-        return JsonValue.Create(RandomString(min, Math.Min(max, min + 24)));
+        return JsonValue.Create(RandomString(min, Math.Min(max, min + 24)))!;
     }
+
+    private string? FormattedString(string? format)
+    {
+        switch (format)
+        {
+            case "date-time":
+                return new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    .AddMinutes(_random.Next(5_000_000)).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            case "date":
+                return new DateTime(2020, 1, 1).AddDays(_random.Next(3650)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            case "email":
+                return $"user{_random.Next(10_000)}@example.com";
+            case "uri":
+                return $"https://example.com/item/{_random.Next(10_000)}";
+            case "uuid":
+                var bytes = new byte[16];
+                _random.NextBytes(bytes);
+                return new Guid(bytes).ToString();
+            default:
+                return null;
+        }
+    }
+
+    private static bool FitsLength(string value, JsonObject s)
+        => (!Json.TryGetInt(s["minLength"], out var min) || value.Length >= min)
+            && (!Json.TryGetInt(s["maxLength"], out var max) || value.Length <= max);
 
     private string RandomString(int min, int max)
     {
@@ -322,14 +337,15 @@ public sealed class SchemaFuzzer
     {
         double? low = Json.TryGetNumber(s["minimum"], out var min) ? min : null;
         double? high = Json.TryGetNumber(s["maximum"], out var max) ? max : null;
+        // Exclusive bounds move to the nearest representable double, so a window such as (x, x + 1e-6) keeps its values.
         if (Json.TryGetNumber(s["exclusiveMinimum"], out var xmin))
         {
-            low = Math.Max(low ?? double.MinValue, xmin + 1e-6);
+            low = Math.Max(low ?? double.MinValue, Math.BitIncrement(xmin));
         }
 
         if (Json.TryGetNumber(s["exclusiveMaximum"], out var xmax))
         {
-            high = Math.Min(high ?? double.MaxValue, xmax - 1e-6);
+            high = Math.Min(high ?? double.MaxValue, Math.BitDecrement(xmax));
         }
 
         var lo = low ?? (high.HasValue ? high.Value - defaultSpan : -defaultSpan / 2);
@@ -340,24 +356,78 @@ public sealed class SchemaFuzzer
     private JsonValue GenerateInteger(JsonObject s)
     {
         var (low, high) = Range(s, 2000);
-        var lo = (long)Math.Ceiling(Math.Clamp(low, -MaxSafeInteger, MaxSafeInteger));
-        var hi = (long)Math.Floor(Math.Clamp(high, -MaxSafeInteger, MaxSafeInteger));
+        var declaredLow = HasLowerBound(s);
+        var declaredHigh = HasUpperBound(s);
+
+        // Defaults stay inside the safe-integer range. A declared bound beyond it is kept as is, and the opposite side is
+        // limited to 2000 values from it, because clamping the declared bound would produce values the schema rejects.
+        long lo;
+        long hi;
+        if (declaredLow && low > MaxSafeInteger)
+        {
+            lo = ToLong(Math.Ceiling(low));
+            hi = ToLong(Math.Min(Math.Floor(high), Math.Ceiling(low) + 2000));
+        }
+        else if (declaredHigh && high < -MaxSafeInteger)
+        {
+            hi = ToLong(Math.Floor(high));
+            lo = ToLong(Math.Max(Math.Ceiling(low), Math.Floor(high) - 2000));
+        }
+        else
+        {
+            lo = ToLong(Math.Ceiling(Math.Clamp(low, -MaxSafeInteger, MaxSafeInteger)));
+            hi = ToLong(Math.Floor(Math.Clamp(high, -MaxSafeInteger, MaxSafeInteger)));
+        }
+
         if (hi < lo)
         {
             hi = lo;
         }
 
-        var value = _random.NextInt64(lo, hi + 1);
         if (Json.TryGetNumber(s["multipleOf"], out var step) && step >= 1 && step == Math.Floor(step))
         {
-            var m = (long)step;
-            var first = (long)Math.Ceiling(lo / (double)m) * m;
-            var last = (long)Math.Floor(hi / (double)m) * m;
-            value = last < first ? first : first + (m * _random.NextInt64(0, ((last - first) / m) + 1));
+            var m = ToLong(step);
+            var firstK = lo / m;
+            if (lo % m != 0 && lo > 0)
+            {
+                firstK++;
+            }
+
+            var lastK = hi / m;
+            if (hi % m != 0 && hi < 0)
+            {
+                lastK--;
+            }
+
+            // A range with no multiple of the step (for example 7..9 with multipleOf 5) yields its lower bound.
+            return JsonValue.Create(lastK < firstK ? lo : NextInRange(firstK, lastK) * m)!;
         }
 
-        return JsonValue.Create(value);
+        return JsonValue.Create(NextInRange(lo, hi))!;
     }
+
+    /// <summary>Returns a uniformly random value in the inclusive range; the span is computed unsigned so it cannot overflow.</summary>
+    private long NextInRange(long low, long high)
+    {
+        var span = unchecked((ulong)high - (ulong)low);
+        if (span >= long.MaxValue)
+        {
+            return _random.Next(2) == 0 ? low : high;
+        }
+
+        return low + _random.NextInt64(0, (long)span + 1);
+    }
+
+    private static bool HasLowerBound(JsonObject s) => s["minimum"] is not null || s["exclusiveMinimum"] is not null;
+
+    private static bool HasUpperBound(JsonObject s) => s["maximum"] is not null || s["exclusiveMaximum"] is not null;
+
+    private static long ToLong(double value) => value switch
+    {
+        >= 9.2233720368547758E18 => long.MaxValue,
+        <= -9.2233720368547758E18 => long.MinValue,
+        _ => (long)value,
+    };
 
     private JsonValue GenerateNumber(JsonObject s)
     {
@@ -365,7 +435,10 @@ public sealed class SchemaFuzzer
         var t = _random.NextDouble();
         var span = high - low;
         var raw = double.IsFinite(span) ? low + (t * span) : (low * (1 - t)) + (high * t);
-        var value = double.IsFinite(raw) ? Math.Round(raw, 3) : low;
+
+        // Round for readable output only when the rounded value stays inside the bounds; a sliver-wide window would lose its values otherwise.
+        var rounded = Math.Round(raw, 3);
+        var value = !double.IsFinite(raw) ? low : rounded >= low && rounded <= high ? rounded : raw;
         return JsonValue.Create(Math.Clamp(value, low, high));
     }
 
@@ -432,7 +505,7 @@ public sealed class SchemaFuzzer
         foreach (var slot in slots)
         {
             var types = JsonSchemaValidator.TypeSet(slot.Schema);
-            if (types is not null)
+            if (types is { Count: > 0 })
             {
                 strategies.Add(() =>
                 {
@@ -486,7 +559,8 @@ public sealed class SchemaFuzzer
                 });
             }
 
-            if (Json.TryGetInt(slot.Schema["maxLength"], out var maxLength))
+            // Lengths beyond the generated-size cap are skipped: building such a string would allocate gigabytes.
+            if (Json.TryGetInt(slot.Schema["maxLength"], out var maxLength) && maxLength is >= 0 and < GeneratedSizeCap)
             {
                 strategies.Add(() =>
                 {
@@ -495,7 +569,7 @@ public sealed class SchemaFuzzer
                 });
             }
 
-            if (Json.TryGetInt(slot.Schema["minLength"], out var minLength) && minLength > 0)
+            if (Json.TryGetInt(slot.Schema["minLength"], out var minLength) && minLength is > 0 and <= GeneratedSizeCap)
             {
                 strategies.Add(() =>
                 {
