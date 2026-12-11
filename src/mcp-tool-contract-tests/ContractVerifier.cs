@@ -126,6 +126,20 @@ public static class ContractVerifier
     {
         private static readonly string[] CompositeKeywords = ["anyOf", "oneOf", "allOf"];
 
+        /// <summary>Keywords handled explicitly by <see cref="Compare"/> or excluded from this comparison.</summary>
+        private static readonly HashSet<string> HandledKeywords = new(
+            LowerBounds.Concat(UpperBounds).Concat(
+            [
+                "type", "enum", "pattern", "format", "multipleOf", "const", "description", "properties", "required",
+                "additionalProperties", "items", "anyOf", "oneOf", "allOf", "$ref", "$defs", "definitions", "$schema",
+            ]),
+            StringComparer.Ordinal);
+
+        private static readonly HashSet<string> AnnotationKeywords = new(StringComparer.Ordinal)
+        {
+            "title", "default", "examples", "deprecated", "readOnly", "writeOnly", "$comment", "$id", "$anchor",
+        };
+
         public void Compare(string path, JsonNode? before, JsonNode? after)
         {
             if (before is null && after is null)
@@ -187,6 +201,55 @@ public static class ContractVerifier
             foreach (var keyword in CompositeKeywords)
             {
                 CompareBranches(path, keyword, b[keyword] as JsonArray, c[keyword] as JsonArray);
+            }
+
+            CompareRemainingKeywords(path, b, c);
+        }
+
+        /// <summary>
+        /// Compares keywords that <see cref="Compare"/> does not handle explicitly. <c>uniqueItems</c> is classified
+        /// by direction; annotation keywords are informational; every other keyword is reported as breaking
+        /// because its semantics are not modelled.
+        /// </summary>
+        private void CompareRemainingKeywords(string path, JsonObject b, JsonObject c)
+        {
+            var keywords = b.Select(p => p.Key).Concat(c.Select(p => p.Key))
+                .Distinct(StringComparer.Ordinal)
+                .Where(k => !HandledKeywords.Contains(k))
+                .Order(StringComparer.Ordinal);
+            foreach (var keyword in keywords)
+            {
+                if (JsonNode.DeepEquals(b[keyword], c[keyword]))
+                {
+                    continue;
+                }
+
+                if (keyword == "uniqueItems")
+                {
+                    var before = Json.GetBool(b, keyword);
+                    var after = Json.GetBool(c, keyword);
+                    if (before != after)
+                    {
+                        var message = $"uniqueItems changed from {before.ToString().ToLowerInvariant()} to {after.ToString().ToLowerInvariant()}";
+                        if (after)
+                        {
+                            Tighten(path, message);
+                        }
+                        else
+                        {
+                            Loosen(path, message);
+                        }
+                    }
+                }
+                else if (AnnotationKeywords.Contains(keyword))
+                {
+                    changes.Add(new ContractChange(ChangeSeverity.Info, path, $"{keyword} changed"));
+                }
+                else
+                {
+                    changes.Add(new ContractChange(ChangeSeverity.Breaking, $"{path}/{keyword}",
+                        $"{keyword} changed; this keyword is compared conservatively"));
+                }
             }
         }
 
