@@ -271,6 +271,28 @@ internal static class Json
     public static string Text(JsonNode? node) => node?.ToJsonString() ?? "null";
 
     /// <summary>
+    /// Serializes a node for a log line. Text longer than <paramref name="maxChars"/> is cut at that many UTF-16 code
+    /// units (one fewer when that would split a surrogate pair) and followed by the full length, for example
+    /// <c>... (5002 chars)</c>. A negative limit is treated as zero.
+    /// </summary>
+    internal static string Preview(JsonNode? node, int maxChars = 300)
+    {
+        var text = Text(node);
+        if (text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        var keep = Math.Max(maxChars, 0);
+        if (keep > 0 && char.IsHighSurrogate(text[keep - 1]))
+        {
+            keep--;
+        }
+
+        return string.Concat(text.AsSpan(0, keep), "... (", text.Length.ToString(CultureInfo.InvariantCulture), " chars)");
+    }
+
+    /// <summary>
     /// Compares two JSON values the way JSON Schema defines equality for <c>uniqueItems</c>: numbers are equal
     /// when their double values are equal (<c>1</c> equals <c>1.0</c>), objects are equal when they have the same
     /// members regardless of key order, arrays are equal element by element, and other values compare by value.

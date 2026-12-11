@@ -141,4 +141,96 @@ public class FuzzAndConformanceTests
         await Assert.ThrowsAsync<ConformanceException>(
             () => s.RunConformanceAsync(new ConformanceOptions { ProgressTool = "backwards", ThrowOnFailure = true }));
     }
+
+    [Fact]
+    public void Preview_ShortValue_IsUnchanged()
+    {
+        var node = new JsonObject { ["q"] = "abc" };
+
+        Assert.Equal(Json.Text(node), Json.Preview(node));
+    }
+
+    [Fact]
+    public void Preview_LongString_IsTruncatedWithLengthNote()
+    {
+        var node = JsonValue.Create(new string('a', 5000));
+
+        var preview = Json.Preview(node);
+
+        Assert.True(preview.Length <= 330, $"preview is {preview.Length} chars");
+        Assert.Matches(@"\.\.\. \(\d+ chars\)$", preview);
+        Assert.EndsWith("... (5002 chars)", preview, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Preview_DoesNotSplitSurrogatePair()
+    {
+        var node = JsonValue.Create(string.Concat(Enumerable.Repeat("\U0001F600", 400)));
+
+        for (var limit = 1; limit <= 40; limit++)
+        {
+            var preview = Json.Preview(node, limit);
+
+            Assert.False(HasLoneSurrogate(preview), $"limit {limit} left a lone surrogate");
+        }
+    }
+
+    [Fact]
+    public void FuzzReport_Format_TruncatesHugeArguments()
+    {
+        var fuzzCase = new FuzzCase(JsonValue.Create(new string('x', 1_000_000)), false, "huge string");
+        var result = new FuzzResult(fuzzCase, FuzzOutcome.AcceptedInvalidInput, null, TimeSpan.Zero);
+        var report = new FuzzReport("search", 1, [result]);
+
+        var text = report.Format();
+
+        Assert.True(text.Length < 2000, $"report is {text.Length} chars");
+        Assert.Contains("chars)", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FuzzOptions_MaxArgumentPreviewChars_IsHonoured()
+    {
+        await using var s = await McpServerUnderTest.StartAsync(FakeMcpServer.Standard().RunAsync);
+        var lines = new List<string>();
+        var options = new FuzzOptions
+        {
+            CallTimeout = TimeSpan.FromMilliseconds(500),
+            Seed = 11,
+            MaxArgumentPreviewChars = 50,
+            ThrowOnFailure = false,
+            Output = lines.Add,
+        };
+
+        var report = await s.FuzzToolAsync("search", 40, options);
+
+        Assert.Equal(report.Results.Count, lines.Count);
+        Assert.Contains(report.Results, r => Json.Text(r.Case.Arguments).Length > 50);
+        for (var i = 0; i < lines.Count; i++)
+        {
+            Assert.EndsWith(Json.Preview(report.Results[i].Case.Arguments, 50), lines[i], StringComparison.Ordinal);
+        }
+    }
+
+    private static bool HasLoneSurrogate(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (char.IsHighSurrogate(text[i]))
+            {
+                if (i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1]))
+                {
+                    return true;
+                }
+
+                i++;
+            }
+            else if (char.IsLowSurrogate(text[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

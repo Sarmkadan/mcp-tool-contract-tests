@@ -67,11 +67,19 @@ public sealed class FuzzOptions
 
     /// <summary>Gets or sets an optional sink for progress lines, for example <c>ITestOutputHelper.WriteLine</c>.</summary>
     public Action<string>? Output { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of characters of each case's JSON arguments shown in progress lines and in the report.
+    /// Longer arguments are cut and followed by their full length. The full arguments stay on the case.
+    /// </summary>
+    public int MaxArgumentPreviewChars { get; set; } = FuzzReport.DefaultArgumentPreviewChars;
 }
 
 /// <summary>Aggregated fuzzing results for one tool.</summary>
 public sealed class FuzzReport
 {
+    internal const int DefaultArgumentPreviewChars = 300;
+
     /// <summary>Initializes a new instance of the <see cref="FuzzReport"/> class.</summary>
     /// <param name="toolName">The fuzzed tool.</param>
     /// <param name="seed">The seed used.</param>
@@ -104,6 +112,9 @@ public sealed class FuzzReport
     /// <summary>Gets a value indicating whether no case failed.</summary>
     public bool Passed => !Failures.Any();
 
+    /// <summary>Gets or sets the argument preview limit used by <see cref="Format"/>, see <see cref="FuzzOptions.MaxArgumentPreviewChars"/>.</summary>
+    internal int MaxArgumentPreviewChars { get; set; } = DefaultArgumentPreviewChars;
+
     /// <summary>Renders the report as plain text.</summary>
     /// <returns>The formatted report.</returns>
     public string Format()
@@ -114,7 +125,7 @@ public sealed class FuzzReport
         foreach (var result in Results.Where(r => r.IsFailure || r.IsWarning))
         {
             sb.Append("  [").Append(result.IsFailure ? "FAIL" : "warn").Append("] ").Append(result.Outcome)
-              .Append(" - ").Append(result.Case.Description).Append(" - arguments ").Append(Json.Text(result.Case.Arguments));
+              .Append(" - ").Append(result.Case.Description).Append(" - arguments ").Append(Json.Preview(result.Case.Arguments, MaxArgumentPreviewChars));
             if (result.Detail is not null)
             {
                 sb.Append(" - ").Append(result.Detail);
@@ -202,7 +213,7 @@ internal static class ToolFuzzRunner
             }
 
             results.Add(result);
-            options.Output?.Invoke($"{result.Outcome,-22} {fuzzCase.Description} {Json.Text(fuzzCase.Arguments)}");
+            options.Output?.Invoke($"{result.Outcome,-22} {fuzzCase.Description} {Json.Preview(fuzzCase.Arguments, options.MaxArgumentPreviewChars)}");
             if (result.Outcome == FuzzOutcome.Crash)
             {
                 break;
@@ -216,7 +227,11 @@ internal static class ToolFuzzRunner
             }
         }
 
-        var report = new FuzzReport(toolName, options.Seed, results) { StoppedEarly = stoppedEarly };
+        var report = new FuzzReport(toolName, options.Seed, results)
+        {
+            StoppedEarly = stoppedEarly,
+            MaxArgumentPreviewChars = options.MaxArgumentPreviewChars,
+        };
         var failed = !report.Passed || (options.TreatWarningsAsFailures && report.Warnings.Any());
         if (failed && options.ThrowOnFailure)
         {
