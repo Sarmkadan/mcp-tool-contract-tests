@@ -87,11 +87,12 @@ public sealed class SchemaFuzzer
 
     private JsonNode? GenerateValue(JsonNode? schema, int depth)
     {
-        if (schema is not JsonObject s)
+        if (schema is not JsonObject declared)
         {
             return RandomString(0, 8);
         }
 
+        var s = declared["allOf"] is JsonArray ? MergeAllOf(declared) : declared;
         if (s["enum"] is JsonArray choices && choices.Count > 0)
         {
             return choices[_random.Next(choices.Count)]?.DeepClone();
@@ -106,13 +107,14 @@ public sealed class SchemaFuzzer
         {
             if (s[combinator] is JsonArray branches && branches.Count > 0)
             {
-                return GenerateValue(branches[_random.Next(branches.Count)], depth);
-            }
-        }
+                var merged = CopyWithout(s, combinator);
+                if (branches[_random.Next(branches.Count)] is JsonObject branch)
+                {
+                    MergeInto(merged, branch);
+                }
 
-        if (s["allOf"] is JsonArray all && all.Count > 0 && JsonSchemaValidator.TypeSet(s) is null && s["properties"] is null)
-        {
-            return GenerateValue(all[0], depth);
+                return GenerateValue(merged, depth);
+            }
         }
 
         var types = JsonSchemaValidator.TypeSet(s);
@@ -138,6 +140,147 @@ public sealed class SchemaFuzzer
             _ => null,
         };
     }
+
+    /// <summary>
+    /// Flattens <c>allOf</c> into a single schema. The schema's own keywords come first, then each branch
+    /// is merged in; the input is not modified.
+    /// </summary>
+    private static JsonObject MergeAllOf(JsonObject schema)
+    {
+        var merged = CopyWithout(schema, "allOf");
+        if (schema["allOf"] is JsonArray branches)
+        {
+            foreach (var branch in branches)
+            {
+                if (branch is JsonObject branchSchema)
+                {
+                    MergeInto(merged, branchSchema["allOf"] is JsonArray ? MergeAllOf(branchSchema) : branchSchema);
+                }
+            }
+        }
+
+        return merged;
+    }
+
+    private static JsonObject CopyWithout(JsonObject schema, string key)
+    {
+        var copy = new JsonObject();
+        foreach (var (name, value) in schema)
+        {
+            if (name != key)
+            {
+                copy[name] = value?.DeepClone();
+            }
+        }
+
+        return copy;
+    }
+
+    /// <summary>
+    /// Merges <paramref name="source"/> into <paramref name="target"/> (which must be owned by the caller).
+    /// Properties and required names are unioned, a property declared twice becomes <c>allOf</c> of both
+    /// subschemas, enum is intersected (an empty intersection keeps the target's enum), numeric bounds take
+    /// the stricter value, and <c>additionalProperties: false</c> wins. Other keywords keep the target's value.
+    /// </summary>
+    private static void MergeInto(JsonObject target, JsonObject source)
+    {
+        if (source["properties"] is JsonObject sourceProperties)
+        {
+            if (target["properties"] is not JsonObject properties)
+            {
+                properties = new JsonObject();
+                target["properties"] = properties;
+            }
+
+            foreach (var (name, subschema) in sourceProperties)
+            {
+                if (properties[name] is not JsonNode existing)
+                {
+                    properties[name] = subschema?.DeepClone();
+                }
+                else if (!JsonNode.DeepEquals(existing, subschema))
+                {
+                    properties[name] = new JsonObject
+                    {
+                        ["allOf"] = new JsonArray(existing.DeepClone(), subschema?.DeepClone()),
+                    };
+                }
+            }
+        }
+
+        if (Json.StringItems(source["required"]).ToList() is { Count: > 0 } names)
+        {
+            if (target["required"] is not JsonArray required)
+            {
+                required = new JsonArray();
+                target["required"] = required;
+            }
+
+            var present = Json.StringItems(required).ToHashSet(StringComparer.Ordinal);
+            foreach (var name in names)
+            {
+                if (present.Add(name))
+                {
+                    required.Add(JsonValue.Create(name));
+                }
+            }
+        }
+
+        if (source["enum"] is JsonArray sourceEnum)
+        {
+            if (target["enum"] is JsonArray targetEnum)
+            {
+                var shared = targetEnum
+                    .Where(t => sourceEnum.Any(v => Json.Text(v) == Json.Text(t)))
+                    .Select(t => t?.DeepClone())
+                    .ToArray();
+                if (shared.Length > 0)
+                {
+                    target["enum"] = new JsonArray(shared);
+                }
+            }
+            else
+            {
+                target["enum"] = sourceEnum.DeepClone();
+            }
+        }
+
+        PickBound(target, source, "minimum", keepHigher: true);
+        PickBound(target, source, "minLength", keepHigher: true);
+        PickBound(target, source, "minItems", keepHigher: true);
+        PickBound(target, source, "maximum", keepHigher: false);
+        PickBound(target, source, "maxLength", keepHigher: false);
+        PickBound(target, source, "maxItems", keepHigher: false);
+
+        if (IsFalse(source["additionalProperties"]))
+        {
+            target["additionalProperties"] = JsonValue.Create(false);
+        }
+
+        foreach (var (name, value) in source)
+        {
+            if (!target.ContainsKey(name))
+            {
+                target[name] = value?.DeepClone();
+            }
+        }
+    }
+
+    private static void PickBound(JsonObject target, JsonObject source, string key, bool keepHigher)
+    {
+        if (!Json.TryGetNumber(source[key], out var incoming))
+        {
+            return;
+        }
+
+        if (!Json.TryGetNumber(target[key], out var current) || (keepHigher ? incoming > current : incoming < current))
+        {
+            target[key] = source[key]!.DeepClone();
+        }
+    }
+
+    private static bool IsFalse(JsonNode? node)
+        => node is JsonValue value && value.GetValueKind() == System.Text.Json.JsonValueKind.False;
 
     private JsonValue GenerateString(JsonObject s)
     {

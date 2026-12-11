@@ -123,4 +123,76 @@ public class SchemaFuzzerTests
         Assert.True(array.Count <= 4096);
         Assert.True(stopwatch.ElapsedMilliseconds < 2000);
     }
+
+    private static JsonObject InheritedDtoSchema => JsonNode.Parse("""
+        {
+          "allOf": [
+            { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+            { "type": "object", "properties": { "b": { "type": "integer", "minimum": 5 } }, "required": ["b"] }
+          ]
+        }
+        """)!.AsObject();
+
+    [Fact]
+    public void GenerateValid_AllOfObjects_ContainsAllRequiredProperties()
+    {
+        var schema = InheritedDtoSchema;
+        var fuzzer = new SchemaFuzzer(21);
+
+        for (var i = 0; i < 100; i++)
+        {
+            var value = Assert.IsType<JsonObject>(fuzzer.GenerateValid(schema));
+
+            _ = value["a"]!.GetValue<string>();
+            Assert.True(value["b"]!.GetValue<long>() >= 5, value.ToJsonString());
+            Assert.True(JsonSchemaValidator.IsValid(value, schema), value.ToJsonString());
+        }
+    }
+
+    [Fact]
+    public void GenerateValid_AnyOfWithSiblingRequired_KeepsRequired()
+    {
+        var schema = JsonNode.Parse("""
+            {
+              "type": "object",
+              "required": ["id"],
+              "properties": { "id": { "type": "string" } },
+              "anyOf": [
+                { "properties": { "x": { "type": "integer" } } },
+                { "properties": { "y": { "type": "boolean" } } }
+              ]
+            }
+            """)!.AsObject();
+        var fuzzer = new SchemaFuzzer(22);
+
+        for (var i = 0; i < 100; i++)
+        {
+            var value = fuzzer.GenerateValid(schema);
+
+            Assert.True(value is JsonObject obj && obj.ContainsKey("id"), value?.ToJsonString());
+            Assert.True(JsonSchemaValidator.IsValid(value, schema), value?.ToJsonString());
+        }
+    }
+
+    [Fact]
+    public void GenerateCases_AllOfSchema_ReachesRequestedCount()
+    {
+        var cases = new SchemaFuzzer(23).GenerateCases(InheritedDtoSchema, 20);
+
+        Assert.True(cases.Count(c => c.ExpectValid) >= 10, string.Join(", ", cases.Select(c => c.Description)));
+    }
+
+    [Fact]
+    public void GenerateValid_AllOfConflictingEnums_FallsBackWithoutThrowing()
+    {
+        var schema = JsonNode.Parse("""{ "allOf": [ { "enum": ["x"] }, { "enum": ["y"] } ] }""")!.AsObject();
+        var fuzzer = new SchemaFuzzer(24);
+
+        for (var i = 0; i < 20; i++)
+        {
+            Assert.Null(Record.Exception(() => fuzzer.GenerateValid(schema)));
+        }
+
+        Assert.Null(Record.Exception(() => new SchemaFuzzer(25).GenerateCases(schema, 10)));
+    }
 }
