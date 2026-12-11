@@ -441,16 +441,16 @@ public static class ContractVerifier
 
             if (!hasBefore)
             {
-                Tighten(path, $"{keyword} {after} introduced");
+                Tighten(path, $"{keyword} {Json.Num(after)} introduced");
             }
             else if (!hasAfter)
             {
-                Loosen(path, $"{keyword} {before} removed");
+                Loosen(path, $"{keyword} {Json.Num(before)} removed");
             }
             else if (before != after)
             {
                 var tighter = tighterWhenHigher ? after > before : after < before;
-                var message = $"{keyword} changed from {before} to {after}";
+                var message = $"{keyword} changed from {Json.Num(before)} to {Json.Num(after)}";
                 if (tighter)
                 {
                     Tighten(path, message);

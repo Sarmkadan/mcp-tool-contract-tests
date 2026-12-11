@@ -271,6 +271,13 @@ internal static class Json
     public static string Text(JsonNode? node) => node?.ToJsonString() ?? "null";
 
     /// <summary>
+    /// Formats a number with the invariant culture using the shortest form that parses back to the same value, so
+    /// <c>1.5</c> stays <c>1.5</c> in every locale (for example <c>1E+21</c> or <c>1E-07</c> for very large or small
+    /// magnitudes). NaN and infinities use the invariant symbols <c>NaN</c>, <c>Infinity</c> and <c>-Infinity</c>.
+    /// </summary>
+    public static string Num(double value) => value.ToString("R", CultureInfo.InvariantCulture);
+
+    /// <summary>
     /// Serializes a node for a log line. Text longer than <paramref name="maxChars"/> is cut at that many UTF-16 code
     /// units (one fewer when that would split a surrogate pair) and followed by the full length, for example
     /// <c>... (5002 chars)</c>. A negative limit is treated as zero.

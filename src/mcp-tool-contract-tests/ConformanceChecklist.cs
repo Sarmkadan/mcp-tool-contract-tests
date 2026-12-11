@@ -415,12 +415,12 @@ internal static class ConformanceChecklist
 
             if (progress <= last)
             {
-                return Fail(id, $"progress must increase, got {progress} after {last}");
+                return Fail(id, $"progress must increase, got {Json.Num(progress)} after {Json.Num(last)}");
             }
 
             if (Json.TryGetNumber(update["total"], out var total) && progress > total)
             {
-                return Fail(id, $"progress {progress} exceeds total {total}");
+                return Fail(id, $"progress {Json.Num(progress)} exceeds total {Json.Num(total)}");
             }
 
             last = progress;

@@ -85,22 +85,22 @@ internal static class JsonSchemaValidator
     {
         if (Json.TryGetNumber(s["minimum"], out var min) && value < min)
         {
-            errors.Add($"{path}: {value} is less than minimum {min}");
+            errors.Add($"{path}: {Json.Num(value)} is less than minimum {Json.Num(min)}");
         }
 
         if (Json.TryGetNumber(s["maximum"], out var max) && value > max)
         {
-            errors.Add($"{path}: {value} is greater than maximum {max}");
+            errors.Add($"{path}: {Json.Num(value)} is greater than maximum {Json.Num(max)}");
         }
 
         if (Json.TryGetNumber(s["exclusiveMinimum"], out var xmin) && value <= xmin)
         {
-            errors.Add($"{path}: {value} must be greater than {xmin}");
+            errors.Add($"{path}: {Json.Num(value)} must be greater than {Json.Num(xmin)}");
         }
 
         if (Json.TryGetNumber(s["exclusiveMaximum"], out var xmax) && value >= xmax)
         {
-            errors.Add($"{path}: {value} must be less than {xmax}");
+            errors.Add($"{path}: {Json.Num(value)} must be less than {Json.Num(xmax)}");
         }
 
         if (Json.TryGetNumber(s["multipleOf"], out var step) && step > 0)
@@ -108,7 +108,7 @@ internal static class JsonSchemaValidator
             var quotient = value / step;
             if (Math.Abs(quotient - Math.Round(quotient)) > 1e-9)
             {
-                errors.Add($"{path}: {value} is not a multiple of {step}");
+                errors.Add($"{path}: {Json.Num(value)} is not a multiple of {Json.Num(step)}");
             }
         }
     }
