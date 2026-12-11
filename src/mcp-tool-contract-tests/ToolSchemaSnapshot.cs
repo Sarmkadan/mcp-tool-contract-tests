@@ -268,12 +268,26 @@ public sealed class ToolSchemaSnapshot
     private static SortedDictionary<string, JsonObject> ReadMap(JsonObject root, string name)
     {
         var map = new SortedDictionary<string, JsonObject>(StringComparer.Ordinal);
-        if (root[name] is JsonObject section)
+        if (!root.ContainsKey(name))
+        {
+            return map;
+        }
+
+        if (root[name] is not JsonObject section)
+        {
+            throw new FormatException($"Snapshot section '{name}' must be an object.");
+        }
+
+        try
         {
             foreach (var (key, value) in section)
             {
                 map[key] = value as JsonObject ?? throw new FormatException($"Snapshot entry {name}/{key} must be an object.");
             }
+        }
+        catch (ArgumentException ex)
+        {
+            throw new FormatException($"Snapshot section '{name}' contains a duplicate entry.", ex);
         }
 
         return map;
