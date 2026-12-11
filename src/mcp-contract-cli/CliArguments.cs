@@ -136,7 +136,7 @@ internal sealed record CliArguments
                     break;
                 case "--out" when command == "snapshot":
                     output = Value();
-                    if (output is null)
+                    if (string.IsNullOrEmpty(output))
                     {
                         error = "--out requires a file path.";
                         return null;
