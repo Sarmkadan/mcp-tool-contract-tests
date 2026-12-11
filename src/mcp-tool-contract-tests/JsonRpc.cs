@@ -262,4 +262,24 @@ internal static class Json
     };
 
     public static string Text(JsonNode? node) => node?.ToJsonString() ?? "null";
+
+    /// <summary>
+    /// Yields the raw value of every string item of <paramref name="array"/>. Non-string items and
+    /// non-array nodes contribute nothing.
+    /// </summary>
+    public static IEnumerable<string> StringItems(JsonNode? array)
+    {
+        if (array is not JsonArray items)
+        {
+            yield break;
+        }
+
+        foreach (var item in items)
+        {
+            if (item is JsonValue value && value.GetValueKind() == JsonValueKind.String)
+            {
+                yield return value.GetValue<string>();
+            }
+        }
+    }
 }

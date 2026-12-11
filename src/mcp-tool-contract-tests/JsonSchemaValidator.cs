@@ -75,7 +75,7 @@ internal static class JsonSchemaValidator
     public static IReadOnlyList<string>? TypeSet(JsonObject schema) => schema["type"] switch
     {
         JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.String => [v.GetValue<string>()],
-        JsonArray a => [.. a.Select(x => Json.Text(x).Trim('"'))],
+        JsonArray a => [.. Json.StringItems(a)],
         _ => null,
     };
 
@@ -179,7 +179,7 @@ internal static class JsonSchemaValidator
     {
         if (s["required"] is JsonArray required)
         {
-            foreach (var name in required.Select(r => Json.Text(r).Trim('"')))
+            foreach (var name in Json.StringItems(required))
             {
                 if (!obj.ContainsKey(name))
                 {

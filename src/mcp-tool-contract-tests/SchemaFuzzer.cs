@@ -244,7 +244,7 @@ public sealed class SchemaFuzzer
     private JsonObject GenerateObject(JsonObject s, int depth)
     {
         var result = new JsonObject();
-        var required = (s["required"] as JsonArray ?? []).Select(r => Json.Text(r).Trim('"')).ToHashSet(StringComparer.Ordinal);
+        var required = Json.StringItems(s["required"]).ToHashSet(StringComparer.Ordinal);
         var properties = s["properties"] as JsonObject ?? [];
         foreach (var (name, propertySchema) in properties)
         {
@@ -401,7 +401,7 @@ public sealed class SchemaFuzzer
 
     private static void CollectRequired(JsonObject value, JsonObject schema, string prefix, List<(JsonObject, string, string)> slots)
     {
-        foreach (var name in (schema["required"] as JsonArray ?? []).Select(r => Json.Text(r).Trim('"')))
+        foreach (var name in Json.StringItems(schema["required"]))
         {
             if (value.ContainsKey(name))
             {

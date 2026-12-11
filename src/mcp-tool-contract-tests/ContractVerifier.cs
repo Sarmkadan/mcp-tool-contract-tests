@@ -551,7 +551,7 @@ public static class ContractVerifier
             => node is JsonValue v && v.GetValueKind() == System.Text.Json.JsonValueKind.False;
 
         private static HashSet<string> RequiredSet(JsonObject schema)
-            => (schema["required"] as JsonArray ?? []).Select(r => Json.Text(r).Trim('"')).ToHashSet(StringComparer.Ordinal);
+            => Json.StringItems(schema["required"]).ToHashSet(StringComparer.Ordinal);
 
         private void Tighten(string path, string message)
             => changes.Add(new ContractChange(isOutput ? ChangeSeverity.Additive : ChangeSeverity.Breaking, path, message));
