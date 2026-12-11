@@ -16,6 +16,10 @@ public sealed class ToolSchemaSnapshot
     /// <summary>Default file name used inside a snapshot directory.</summary>
     public const string DefaultFileName = "mcp-contract.snapshot.json";
 
+    // Windows can refuse a replace while another process holds the target open; retry before giving up.
+    private const int MoveRetries = 3;
+    private static readonly TimeSpan MoveRetryDelay = TimeSpan.FromMilliseconds(20);
+
     private ToolSchemaSnapshot(
         string? serverName,
         SortedDictionary<string, JsonObject> tools,
@@ -104,15 +108,34 @@ public sealed class ToolSchemaSnapshot
     /// <param name="path">File path.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task that completes when the file is written.</returns>
+    /// <remarks>
+    /// The text is written to a temporary file next to <paramref name="path"/> and then moved over it, so
+    /// readers never see a partial file. If the save fails or is cancelled, the previous content of
+    /// <paramref name="path"/> is kept and the temporary file is removed.
+    /// </remarks>
     public async Task SaveAsync(string path, CancellationToken cancellationToken = default)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        var fullPath = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
             Directory.CreateDirectory(directory);
         }
 
-        await File.WriteAllTextAsync(path, ToJson() + "\n", cancellationToken).ConfigureAwait(false);
+        var tempPath = Path.Combine(
+            directory ?? string.Empty,
+            Path.GetFileName(fullPath) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp");
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, ToJson() + "\n", cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            await MoveOverAsync(tempPath, fullPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            TryDelete(tempPath);
+            throw;
+        }
     }
 
     /// <summary>Serialises the snapshot as stable, indented JSON.</summary>
@@ -128,6 +151,36 @@ public sealed class ToolSchemaSnapshot
             ["resources"] = WriteMap(Resources),
         };
         return root.ToJsonString(Json.Indented).Replace("\r\n", "\n", StringComparison.Ordinal);
+    }
+
+    private static async Task MoveOverAsync(string source, string destination, CancellationToken cancellationToken)
+    {
+        for (var retry = 0; ; retry++)
+        {
+            try
+            {
+                File.Move(source, destination, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && retry < MoveRetries)
+            {
+                await Task.Delay(MoveRetryDelay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     private static SortedDictionary<string, JsonObject> Index(
