@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace McpToolContractTests;
@@ -22,6 +23,13 @@ public sealed class McpServerOptions
 
     /// <summary>Gets or sets how long to wait for the server to stop gracefully on dispose.</summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Gets or sets the maximum number of pages a single list call (<c>tools/list</c>, <c>prompts/list</c>,
+    /// <c>resources/list</c>) may return while it still has a next cursor. Exceeding it throws
+    /// <see cref="McpProtocolException"/>. Zero or a negative value disables the limit.
+    /// </summary>
+    public int MaxListPages { get; set; } = 1000;
 }
 
 /// <summary>Options for <see cref="McpServerUnderTest.VerifySchemasAsync"/>.</summary>
@@ -624,6 +632,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
         }
 
         string? cursor = null;
+        var pages = 0;
         var seenCursors = new HashSet<string>(StringComparer.Ordinal);
         do
         {
@@ -636,10 +645,30 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             }
 
             items.AddRange(page.OfType<JsonObject>().Select(i => (JsonObject)i.DeepClone()));
-            cursor = Json.GetString(result, "nextCursor");
+            pages++;
+
+            var nextCursor = result["nextCursor"];
+            if (nextCursor is null)
+            {
+                cursor = null;
+            }
+            else if (nextCursor is JsonValue value && value.GetValueKind() == JsonValueKind.String)
+            {
+                cursor = value.GetValue<string>();
+            }
+            else
+            {
+                throw new McpProtocolException($"{method} returned a nextCursor that is not a string: {Json.Text(nextCursor)}.");
+            }
+
             if (cursor is not null && !seenCursors.Add(cursor))
             {
                 throw new McpProtocolException($"{method} returned the cursor '{cursor}' twice; pagination would loop forever.");
+            }
+
+            if (cursor is not null && Options.MaxListPages > 0 && pages >= Options.MaxListPages)
+            {
+                throw new McpProtocolException($"{method} returned more than {Options.MaxListPages} pages; pagination does not terminate.");
             }
         }
         while (cursor is not null);
