@@ -246,12 +246,67 @@ internal static class JsonSchemaValidator
             errors.Add($"{path}: more than {maxProps} properties");
         }
 
+        if (s["propertyNames"] is JsonNode propertyNamesSchema)
+        {
+            foreach (var key in obj.Select(p => p.Key))
+            {
+                var nameErrors = new List<string>();
+                Validate(JsonValue.Create(key), propertyNamesSchema, path, nameErrors);
+                if (nameErrors.Count > 0)
+                {
+                    errors.Add($"{path}: property name '{key}' is invalid");
+                }
+            }
+        }
+
+        if (s["dependentRequired"] is JsonObject dependentRequired)
+        {
+            foreach (var (trigger, dependents) in dependentRequired)
+            {
+                if (!obj.ContainsKey(trigger) || dependents is not JsonArray dependentList)
+                {
+                    continue;
+                }
+
+                foreach (var dependent in Json.StringItems(dependentList))
+                {
+                    if (!obj.ContainsKey(dependent))
+                    {
+                        errors.Add($"{path}: property '{dependent}' is required when '{trigger}' is present");
+                    }
+                }
+            }
+        }
+
+        if (s["dependentSchemas"] is JsonObject dependentSchemas)
+        {
+            foreach (var (trigger, dependentSchema) in dependentSchemas)
+            {
+                if (obj.ContainsKey(trigger))
+                {
+                    Validate(obj, dependentSchema, path, errors);
+                }
+            }
+        }
+
         var properties = s["properties"] as JsonObject;
+        var patternProperties = s["patternProperties"] as JsonObject;
         foreach (var (name, value) in obj)
         {
+            var covered = false;
             if (properties is not null && properties.TryGetPropertyValue(name, out var propertySchema))
             {
                 Validate(value, propertySchema, $"{path}.{name}", errors);
+                covered = true;
+            }
+
+            if (patternProperties is not null && ApplyPatternProperties(patternProperties, name, value, path, errors))
+            {
+                covered = true;
+            }
+
+            if (covered)
+            {
                 continue;
             }
 
@@ -265,6 +320,43 @@ internal static class JsonSchemaValidator
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// Validates <paramref name="value"/> against every <c>patternProperties</c> schema whose pattern matches
+    /// <paramref name="name"/>. Returns true when at least one pattern covers the name, so that
+    /// <c>additionalProperties</c> does not apply to it. A pattern that cannot be compiled or times out
+    /// is not enforced, but still covers the name to avoid reporting a valid property as unexpected.
+    /// </summary>
+    private static bool ApplyPatternProperties(JsonObject patternProperties, string name, JsonNode? value, string path, List<string> errors)
+    {
+        var covered = false;
+        foreach (var (pattern, patternSchema) in patternProperties)
+        {
+            var regex = PatternCache.Get(pattern);
+            if (regex is null)
+            {
+                // Uncompilable pattern: it cannot be enforced, so the name is treated as covered.
+                covered = true;
+                continue;
+            }
+
+            try
+            {
+                if (regex.IsMatch(name))
+                {
+                    covered = true;
+                    Validate(value, patternSchema, $"{path}.{name}", errors);
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Pathological pattern: unenforceable, so the name is treated as covered.
+                covered = true;
+            }
+        }
+
+        return covered;
     }
 
     private static void CheckCombinators(JsonNode? instance, JsonObject s, string path, List<string> errors)
@@ -290,6 +382,15 @@ internal static class JsonSchemaValidator
         if (s["not"] is JsonNode not && IsValid(instance, not))
         {
             errors.Add($"{path}: value must not match the 'not' schema");
+        }
+
+        if (s["if"] is JsonNode ifSchema)
+        {
+            var branch = IsValid(instance, ifSchema) ? s["then"] : s["else"];
+            if (branch is not null)
+            {
+                Validate(instance, branch, path, errors);
+            }
         }
     }
 }

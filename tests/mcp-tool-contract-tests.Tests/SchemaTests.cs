@@ -185,4 +185,58 @@ public class SchemaTests
 
         Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
     }
+
+    [Theory]
+    [InlineData("""{"x-trace":"1"}""", true)]
+    [InlineData("""{"x-trace":1}""", false)]
+    [InlineData("""{"y":"1"}""", false)]
+    public void PatternProperties_AreNotAdditional(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"object","patternProperties":{"^x-":{"type":"string"}},"additionalProperties":false}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Theory]
+    [InlineData("""{"abc":1}""", true)]
+    [InlineData("""{"ab-c":1}""", false)]
+    public void PropertyNames_Pattern(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"object","propertyNames":{"pattern":"^[a-z]+$"}}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Theory]
+    [InlineData("""{"a":1}""", false)]
+    [InlineData("""{"a":1,"b":2}""", true)]
+    [InlineData("""{"b":2}""", true)]
+    public void DependentRequired(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"object","dependentRequired":{"a":["b"]}}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Theory]
+    [InlineData("""{"kind":"a","x":1}""", true)]
+    [InlineData("""{"kind":"a"}""", false)]
+    [InlineData("""{"kind":"b","y":1}""", true)]
+    [InlineData("""{"kind":"b"}""", false)]
+    public void IfThenElse(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{"required":["x"]},"else":{"required":["y"]}}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Fact]
+    public void Fuzzer_PatternPropertiesSchema_ProducesValidCases()
+    {
+        var schema = JsonNode.Parse("""{"type":"object","patternProperties":{"^x-":{"type":"string"}},"additionalProperties":false}""")!.AsObject();
+
+        var cases = new SchemaFuzzer(3).GenerateCases(schema, 20);
+
+        Assert.All(cases.Where(c => c.ExpectValid), c => Assert.True(JsonSchemaValidator.IsValid(c.Arguments, schema)));
+    }
 }
