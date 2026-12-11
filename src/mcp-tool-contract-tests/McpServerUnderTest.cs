@@ -30,6 +30,13 @@ public sealed class McpServerOptions
     /// <see cref="McpProtocolException"/>. Zero or a negative value disables the limit.
     /// </summary>
     public int MaxListPages { get; set; } = 1000;
+
+    /// <summary>
+    /// Gets or sets the longest line, in UTF-8 bytes excluding its terminating newline, that the client keeps from the
+    /// server's output. A longer line is discarded up to its newline and recorded in
+    /// <see cref="McpServerUnderTest.ProtocolViolations"/>, so a server that writes without newlines cannot exhaust memory.
+    /// </summary>
+    public int MaxMessageBytes { get; set; } = 16 * 1024 * 1024;
 }
 
 /// <summary>Options for <see cref="McpServerUnderTest.VerifySchemasAsync"/>.</summary>
@@ -174,7 +181,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        var session = new McpSession(serverToClient, clientToServer);
+        var session = new McpSession(serverToClient, clientToServer, options.MaxMessageBytes);
         async ValueTask Shutdown()
         {
             await session.DisposeAsync().ConfigureAwait(false);
@@ -271,7 +278,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
         }
 
         process.BeginErrorReadLine();
-        var session = new McpSession(process.StandardOutput.BaseStream, process.StandardInput.BaseStream);
+        var session = new McpSession(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, options.MaxMessageBytes);
 
         var exitGate = new object();
         int? exitCode = null;

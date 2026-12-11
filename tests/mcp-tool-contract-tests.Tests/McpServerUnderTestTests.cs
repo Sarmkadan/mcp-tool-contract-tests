@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Nodes;
 
 namespace McpToolContractTests.Tests;
@@ -294,5 +295,130 @@ public sealed class McpServerUnderTestTests : IDisposable
 
         using var reader = new StreamReader(pipe);
         Assert.Equal("hello world", await reader.ReadToEndAsync());
+    }
+
+    [Fact]
+    public async Task OversizedLine_IsRecordedAndDiscarded()
+    {
+        static async Task Noisy(Stream input, Stream output, CancellationToken ct)
+        {
+            await output.WriteAsync(Encoding.UTF8.GetBytes(new string('x', 10 * 1024) + "\n"), ct);
+            await FakeMcpServer.Standard().RunAsync(input, output, ct);
+        }
+
+        await using var s = await McpServerUnderTest.StartAsync(Noisy, new McpServerOptions { MaxMessageBytes = 1024 });
+
+        var violation = Assert.Single(s.ProtocolViolations);
+        Assert.Contains("longer than 1024", violation, StringComparison.Ordinal);
+        Assert.Equal("fake-server", s.ServerName);
+        Assert.NotEmpty(await s.ListToolsAsync());
+    }
+
+    [Fact]
+    public async Task LineExactlyAtLimit_IsAccepted()
+    {
+        const string prefix = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"";
+        const string suffix = "\"}}";
+        const int limit = 1024;
+        var line = prefix + new string('x', limit - prefix.Length - suffix.Length) + suffix;
+
+        async Task Exact(Stream input, Stream output, CancellationToken ct)
+        {
+            await output.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"), ct);
+            await FakeMcpServer.Standard().RunAsync(input, output, ct);
+        }
+
+        await using var s = await McpServerUnderTest.StartAsync(Exact, new McpServerOptions { MaxMessageBytes = limit });
+
+        Assert.Equal(limit, Encoding.UTF8.GetByteCount(line));
+        Assert.Empty(s.ProtocolViolations);
+        Assert.Single(s.Notifications);
+    }
+
+    [Fact]
+    public async Task OversizedLineWithoutNewline_ThenEof_DoesNotThrowOrHang()
+    {
+        static async Task Unterminated(Stream input, Stream output, CancellationToken ct)
+        {
+            await output.WriteAsync(Encoding.UTF8.GetBytes(new string('x', 5 * 1024)), ct);
+        }
+
+        await using var s = await McpServerUnderTest.StartAsync(
+            Unterminated, new McpServerOptions { MaxMessageBytes = 1024, Initialize = false });
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!s.HasExited && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.True(s.HasExited);
+        Assert.Null(s.ServerFault);
+        Assert.Contains(s.ProtocolViolations, v => v.Contains("longer than 1024", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task MultiByteCharactersSplitAcrossChunks_AreDecoded()
+    {
+        const string text = "ok \U0001F680 done";
+        var server = new FakeMcpServer();
+        server.Tools.Add(new FakeTool(FakeMcpServer.Tool("emoji", "{}"),
+            (_, _) => Task.FromResult(FakeMcpServer.TextResult(text))));
+
+        Task Server(Stream input, Stream output, CancellationToken ct) =>
+            server.RunAsync(input, new OneByteWriteStream(output), ct);
+
+        await using var s = await McpServerUnderTest.StartAsync(Server);
+
+        var response = await s.CallToolAsync("emoji", new JsonObject());
+
+        Assert.Equal(text, response.Result!["content"]![0]!["text"]!.GetValue<string>());
+    }
+
+    /// <summary>Forwards every write to the inner stream one byte at a time, so that readers see split characters.</summary>
+    private sealed class OneByteWriteStream(Stream inner) : Stream
+    {
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                inner.Write(buffer, offset + i, 1);
+            }
+        }
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            for (var i = 0; i < buffer.Length; i++)
+            {
+                await inner.WriteAsync(buffer.Slice(i, 1), cancellationToken);
+            }
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -11,8 +12,10 @@ namespace McpToolContractTests;
 /// </summary>
 internal sealed class McpSession : IAsyncDisposable
 {
-    private readonly StreamReader _reader;
+    private readonly Stream _input;
     private readonly Stream _output;
+    private readonly int _maxMessageBytes;
+    private readonly byte[] _chunk = new byte[8 * 1024];
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<string, PendingRequest> _pending = new();
     private readonly List<JsonObject> _notifications = [];
@@ -21,11 +24,15 @@ internal sealed class McpSession : IAsyncDisposable
     private readonly Task _readLoop;
     private long _nextId;
     private volatile bool _closed;
+    private int _chunkStart;
+    private int _chunkEnd;
+    private bool _firstLine = true;
 
-    public McpSession(Stream input, Stream output)
+    public McpSession(Stream input, Stream output, int maxMessageBytes = 16 * 1024 * 1024)
     {
-        _reader = new StreamReader(input, new UTF8Encoding(false));
+        _input = input;
         _output = output;
+        _maxMessageBytes = maxMessageBytes;
         _readLoop = Task.Run(ReadLoopAsync);
     }
 
@@ -208,7 +215,7 @@ internal sealed class McpSession : IAsyncDisposable
             // The read loop is abandoned; the process or pipe is torn down by the owner.
         }
 
-        _reader.Dispose();
+        _input.Dispose();
         _cts.Dispose();
         _writeLock.Dispose();
     }
@@ -219,7 +226,7 @@ internal sealed class McpSession : IAsyncDisposable
         {
             while (true)
             {
-                var line = await _reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
+                var line = await ReadBoundedLineAsync(_cts.Token).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
@@ -274,6 +281,79 @@ internal sealed class McpSession : IAsyncDisposable
                 pending.Fail(new McpTransportClosedException());
             }
         }
+    }
+
+    /// <summary>
+    /// Reads the next line of server output as UTF-8 without its terminator. A line longer than the limit is
+    /// recorded as one protocol violation and skipped without being stored, so memory stays bounded by the limit.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The line, or <c>null</c> at the end of the stream.</returns>
+    private async Task<string?> ReadBoundedLineAsync(CancellationToken cancellationToken)
+    {
+        var line = new ArrayBufferWriter<byte>();
+        var oversized = false;
+        while (true)
+        {
+            if (_chunkStart == _chunkEnd)
+            {
+                _chunkEnd = await _input.ReadAsync(_chunk, cancellationToken).ConfigureAwait(false);
+                _chunkStart = 0;
+                if (_chunkEnd == 0)
+                {
+                    // A partial last line is still delivered, unless it was discarded for being too long.
+                    return oversized || line.WrittenCount == 0 ? null : DecodeLine(line.WrittenSpan);
+                }
+            }
+
+            var pending = _chunk.AsSpan(_chunkStart, _chunkEnd - _chunkStart);
+            var newline = pending.IndexOf((byte)'\n');
+            var take = newline < 0 ? pending.Length : newline;
+            if (!oversized)
+            {
+                if (line.WrittenCount + take > _maxMessageBytes)
+                {
+                    oversized = true;
+                    line.Clear();
+                    AddViolation($"Server wrote a line longer than {_maxMessageBytes} bytes; the output was discarded");
+                }
+                else
+                {
+                    line.Write(pending[..take]);
+                }
+            }
+
+            if (newline < 0)
+            {
+                _chunkStart = _chunkEnd;
+                continue;
+            }
+
+            _chunkStart += newline + 1;
+            if (!oversized)
+            {
+                return DecodeLine(line.WrittenSpan);
+            }
+
+            oversized = false;
+            line.Clear();
+        }
+    }
+
+    private string DecodeLine(ReadOnlySpan<byte> bytes)
+    {
+        ReadOnlySpan<byte> utf8Bom = [0xEF, 0xBB, 0xBF];
+        var content = bytes.EndsWith("\r"u8) ? bytes[..^1] : bytes;
+        if (_firstLine)
+        {
+            _firstLine = false;
+            if (content.StartsWith(utf8Bom))
+            {
+                content = content[utf8Bom.Length..];
+            }
+        }
+
+        return Encoding.UTF8.GetString(content);
     }
 
     private async Task DispatchAsync(JsonNode? node, bool inArray = false)
