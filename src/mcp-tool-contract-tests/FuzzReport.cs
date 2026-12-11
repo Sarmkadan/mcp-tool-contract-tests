@@ -56,6 +56,9 @@ public sealed class FuzzOptions
     /// <summary>Gets or sets how long to wait for each call before reporting a hang.</summary>
     public TimeSpan CallTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>Gets or sets how many <see cref="FuzzOutcome.Hang"/> results in a row stop the run. Zero or less disables the limit.</summary>
+    public int MaxConsecutiveHangs { get; set; } = 3;
+
     /// <summary>Gets or sets a value indicating whether failures raise <see cref="FuzzFailureException"/>.</summary>
     public bool ThrowOnFailure { get; set; } = true;
 
@@ -89,6 +92,9 @@ public sealed class FuzzReport
     /// <summary>Gets all results in the order they were sent.</summary>
     public IReadOnlyList<FuzzResult> Results { get; }
 
+    /// <summary>Gets the reason the run stopped before every case was sent, or null when every case ran.</summary>
+    public string? StoppedEarly { get; init; }
+
     /// <summary>Gets the failing results.</summary>
     public IEnumerable<FuzzResult> Failures => Results.Where(r => r.IsFailure);
 
@@ -115,6 +121,11 @@ public sealed class FuzzReport
             }
 
             sb.Append('\n');
+        }
+
+        if (StoppedEarly is not null)
+        {
+            sb.Append("  stopped early: ").Append(StoppedEarly).Append('\n');
         }
 
         return sb.ToString();
@@ -169,6 +180,8 @@ internal static class ToolFuzzRunner
 
         var cases = new SchemaFuzzer(options.Seed).GenerateCases(inputSchema, iterations);
         var results = new List<FuzzResult>(cases.Count);
+        var consecutiveHangs = 0;
+        string? stoppedEarly = null;
         foreach (var fuzzCase in cases)
         {
             var stopwatch = Stopwatch.StartNew();
@@ -194,9 +207,16 @@ internal static class ToolFuzzRunner
             {
                 break;
             }
+
+            consecutiveHangs = result.Outcome == FuzzOutcome.Hang ? consecutiveHangs + 1 : 0;
+            if (options.MaxConsecutiveHangs > 0 && consecutiveHangs >= options.MaxConsecutiveHangs && results.Count < cases.Count)
+            {
+                stoppedEarly = $"{consecutiveHangs} consecutive hangs; {cases.Count - results.Count} case(s) not run";
+                break;
+            }
         }
 
-        var report = new FuzzReport(toolName, options.Seed, results);
+        var report = new FuzzReport(toolName, options.Seed, results) { StoppedEarly = stoppedEarly };
         var failed = !report.Passed || (options.TreatWarningsAsFailures && report.Warnings.Any());
         if (failed && options.ThrowOnFailure)
         {

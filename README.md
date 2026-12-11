@@ -86,7 +86,7 @@ Exit codes: `0` pass, `1` contract failure, `2` usage error, `3` the server coul
 | `RejectedValidInput` | business rules are stricter than the schema | warning |
 | `MalformedResponse`, `OutputSchemaViolation`, `Hang`, `Crash` | broken | yes |
 
-Fuzzing uses a fixed seed by default (`FuzzOptions.Seed`), so failures reproduce.
+Fuzzing uses a fixed seed by default (`FuzzOptions.Seed`), so failures reproduce. After `FuzzOptions.MaxConsecutiveHangs` hangs in a row (default 3; `0` disables the limit) the run stops early, and the report's `StoppedEarly` and `stopped early:` line state how many cases were not run.
 
 ## Roadmap
 
