@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -132,16 +134,19 @@ internal static class JsonSchemaValidator
         var pattern = Json.GetString(s, "pattern");
         if (pattern is not null)
         {
+            var regex = PatternCache.Get(pattern);
+            if (regex is null)
+            {
+                // An invalid pattern cannot be enforced.
+                return;
+            }
+
             try
             {
-                if (!Regex.IsMatch(value, pattern, RegexOptions.None, RegexTimeout))
+                if (!regex.IsMatch(value))
                 {
                     errors.Add($"{path}: string does not match pattern {pattern}");
                 }
-            }
-            catch (ArgumentException)
-            {
-                // An invalid pattern cannot be enforced.
             }
             catch (RegexMatchTimeoutException)
             {
@@ -248,5 +253,100 @@ internal static class JsonSchemaValidator
         {
             errors.Add($"{path}: value must not match the 'not' schema");
         }
+    }
+}
+
+/// <summary>
+/// Compiles JSON Schema (ECMA-262) patterns once and reuses them. The cache is cleared when it
+/// grows past 256 entries, which bounds memory for long-running fuzzing over many schemas.
+/// </summary>
+internal static class PatternCache
+{
+    private const int MaxEntries = 256;
+
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(100);
+
+    private static readonly ConcurrentDictionary<string, Regex?> Cache = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Returns the compiled regex for <paramref name="pattern"/>, or null when the pattern cannot be
+    /// compiled. A null result means the pattern is not enforced.
+    /// </summary>
+    public static Regex? Get(string pattern)
+    {
+        if (Cache.Count >= MaxEntries)
+        {
+            Cache.Clear();
+        }
+
+        return Cache.GetOrAdd(pattern, Compile);
+    }
+
+    private static Regex? Compile(string pattern)
+    {
+        try
+        {
+            return new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.ECMAScript, MatchTimeout);
+        }
+        catch (ArgumentException)
+        {
+            // ECMAScript mode rejects constructs such as lookbehind, \p{..} and named groups.
+        }
+
+        try
+        {
+            return new Regex(RewriteDigitEscapes(pattern), RegexOptions.CultureInvariant, MatchTimeout);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Rewrites <c>\d</c> and <c>\D</c> to ASCII-only equivalents so that .NET does not match Unicode
+    /// decimal digits. Escape pairs are copied unchanged, so an escaped backslash followed by a
+    /// <c>d</c> is left alone.
+    /// </summary>
+    private static string RewriteDigitEscapes(string pattern)
+    {
+        var sb = new StringBuilder(pattern.Length + 16);
+        var inClass = false;
+
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (c == '\\' && i + 1 < pattern.Length)
+            {
+                var next = pattern[++i];
+                if (next == 'd')
+                {
+                    sb.Append(inClass ? "0-9" : "[0-9]");
+                }
+                else if (next == 'D' && !inClass)
+                {
+                    sb.Append("[^0-9]");
+                }
+                else
+                {
+                    sb.Append(c).Append(next);
+                }
+            }
+            else
+            {
+                if (c == '[' && !inClass)
+                {
+                    inClass = true;
+                }
+                else if (c == ']' && inClass)
+                {
+                    inClass = false;
+                }
+
+                sb.Append(c);
+            }
+        }
+
+        return sb.ToString();
     }
 }

@@ -85,6 +85,52 @@ public class SchemaTests
             null, [FakeMcpServer.Tool("a", "{}"), FakeMcpServer.Tool("a", "{}")], [], []));
     }
 
+    [Fact]
+    public void Pattern_Digits_DoNotMatchUnicodeDigits()
+    {
+        var schema = JsonNode.Parse("""{"type":"string","pattern":"^\\d{4}$"}""");
+
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create("2024"), schema));
+        Assert.False(JsonSchemaValidator.IsValid(JsonValue.Create("٤٥٦٧"), schema));
+    }
+
+    [Fact]
+    public void Pattern_Unanchored_MatchesSubstring()
+    {
+        var schema = JsonNode.Parse("""{"type":"string","pattern":"abc"}""");
+
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create("xxabcxx"), schema));
+    }
+
+    [Fact]
+    public void Pattern_WithLookbehind_FallsBackAndStillValidates()
+    {
+        var schema = JsonNode.Parse("""{"type":"string","pattern":"(?<=a)b"}""");
+
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create("ab"), schema));
+        Assert.False(JsonSchemaValidator.IsValid(JsonValue.Create("cb"), schema));
+    }
+
+    [Fact]
+    public void Pattern_Invalid_IsIgnored()
+    {
+        var schema = JsonNode.Parse("""{"type":"string","pattern":"("}""");
+
+        Assert.Empty(JsonSchemaValidator.Validate(JsonValue.Create("anything"), schema));
+    }
+
+    [Fact]
+    public void Pattern_CacheIsReused()
+    {
+        const string pattern = "^[a-z]+[0-9]*$";
+        var schema = JsonNode.Parse("""{"type":"string","pattern":"^[a-z]+[0-9]*$"}""");
+
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create("abc1"), schema));
+        Assert.True(JsonSchemaValidator.IsValid(JsonValue.Create("xyz"), schema));
+
+        Assert.Same(PatternCache.Get(pattern), PatternCache.Get(pattern));
+    }
+
     [Theory]
     [InlineData("not json")]
     [InlineData("[]")]
