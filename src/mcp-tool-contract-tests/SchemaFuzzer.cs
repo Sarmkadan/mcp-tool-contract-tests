@@ -20,6 +20,8 @@ public sealed class SchemaFuzzer
 {
     private const int MaxDepth = 4;
     private const string Alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-";
+    private const int GeneratedSizeCap = 4096;
+    private const double MaxSafeInteger = 9007199254740992d;
     private readonly Random _random;
 
     /// <summary>Initializes a new instance of the <see cref="SchemaFuzzer"/> class.</summary>
@@ -156,8 +158,8 @@ public sealed class SchemaFuzzer
                 return JsonValue.Create(new Guid(bytes).ToString());
         }
 
-        var min = Json.TryGetInt(s["minLength"], out var minLength) ? Math.Max(0, minLength) : 0;
-        var max = Json.TryGetInt(s["maxLength"], out var maxLength) ? Math.Max(min, maxLength) : min + 12;
+        var min = Math.Min(Json.TryGetInt(s["minLength"], out var minLength) ? Math.Max(0, minLength) : 0, GeneratedSizeCap);
+        var max = Math.Min(Json.TryGetInt(s["maxLength"], out var maxLength) ? Math.Max(min, maxLength) : min + 12, GeneratedSizeCap);
         return JsonValue.Create(RandomString(min, Math.Min(max, min + 24)));
     }
 
@@ -195,8 +197,8 @@ public sealed class SchemaFuzzer
     private JsonValue GenerateInteger(JsonObject s)
     {
         var (low, high) = Range(s, 2000);
-        var lo = (long)Math.Ceiling(low);
-        var hi = (long)Math.Floor(high);
+        var lo = (long)Math.Ceiling(Math.Clamp(low, -MaxSafeInteger, MaxSafeInteger));
+        var hi = (long)Math.Floor(Math.Clamp(high, -MaxSafeInteger, MaxSafeInteger));
         if (hi < lo)
         {
             hi = lo;
@@ -217,14 +219,17 @@ public sealed class SchemaFuzzer
     private JsonValue GenerateNumber(JsonObject s)
     {
         var (low, high) = Range(s, 2000);
-        var value = Math.Round(low + (_random.NextDouble() * (high - low)), 3);
+        var t = _random.NextDouble();
+        var span = high - low;
+        var raw = double.IsFinite(span) ? low + (t * span) : (low * (1 - t)) + (high * t);
+        var value = double.IsFinite(raw) ? Math.Round(raw, 3) : low;
         return JsonValue.Create(Math.Clamp(value, low, high));
     }
 
     private JsonArray GenerateArray(JsonObject s, int depth)
     {
-        var min = Json.TryGetInt(s["minItems"], out var minItems) ? Math.Max(0, minItems) : 0;
-        var max = Json.TryGetInt(s["maxItems"], out var maxItems) ? Math.Max(min, maxItems) : min + 3;
+        var min = Math.Min(Json.TryGetInt(s["minItems"], out var minItems) ? Math.Max(0, minItems) : 0, GeneratedSizeCap);
+        var max = Math.Min(Json.TryGetInt(s["maxItems"], out var maxItems) ? Math.Max(min, maxItems) : min + 3, GeneratedSizeCap);
         var count = depth >= MaxDepth ? min : _random.Next(min, Math.Min(max, min + 3) + 1);
         var array = new JsonArray();
         var unique = Json.GetBool(s, "uniqueItems");

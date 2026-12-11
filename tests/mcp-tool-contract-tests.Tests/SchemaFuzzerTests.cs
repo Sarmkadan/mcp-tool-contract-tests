@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 
 namespace McpToolContractTests.Tests;
@@ -68,5 +69,58 @@ public class SchemaFuzzerTests
 
         Assert.Equal(10, cases.Count);
         Assert.All(cases.Where(c => !c.ExpectValid), c => Assert.IsNotType<JsonObject>(c.Arguments));
+    }
+
+    [Fact]
+    public void GenerateValid_IntegerAtInt64Max_DoesNotThrow()
+    {
+        var schema = JsonNode.Parse("""{ "type": "integer", "maximum": 9223372036854775807 }""")!.AsObject();
+        var fuzzer = new SchemaFuzzer(11);
+
+        for (var i = 0; i < 50; i++)
+        {
+            var value = fuzzer.GenerateValid(schema);
+
+            Assert.True(value!.GetValue<long>() <= 1L << 53);
+        }
+    }
+
+    [Fact]
+    public void GenerateValid_NumberFullDoubleRange_IsFinite()
+    {
+        var schema = JsonNode.Parse("""{ "type": "number", "minimum": -1.7e308, "maximum": 1.7e308 }""")!.AsObject();
+        var fuzzer = new SchemaFuzzer(12);
+
+        for (var i = 0; i < 200; i++)
+        {
+            var value = fuzzer.GenerateValid(schema)!.GetValue<double>();
+
+            Assert.True(double.IsFinite(value));
+            Assert.InRange(value, -1.7e308, 1.7e308);
+        }
+    }
+
+    [Fact]
+    public void GenerateValid_HugeMinLength_IsCapped()
+    {
+        var schema = JsonNode.Parse("""{ "type": "string", "minLength": 2000000000 }""")!.AsObject();
+
+        var value = new SchemaFuzzer(13).GenerateValid(schema)!.GetValue<string>();
+
+        Assert.True(value.Length <= 4096);
+    }
+
+    [Fact]
+    public void GenerateValid_HugeMinItems_ReturnsQuickly()
+    {
+        var schema = JsonNode.Parse("""{ "type": "array", "minItems": 1000000000 }""")!.AsObject();
+        var stopwatch = Stopwatch.StartNew();
+
+        var value = new SchemaFuzzer(14).GenerateValid(schema);
+        stopwatch.Stop();
+
+        var array = Assert.IsType<JsonArray>(value);
+        Assert.True(array.Count <= 4096);
+        Assert.True(stopwatch.ElapsedMilliseconds < 2000);
     }
 }
