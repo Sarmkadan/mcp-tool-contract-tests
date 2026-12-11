@@ -216,7 +216,14 @@ public sealed class McpServerStartException : Exception
 
 internal static class Json
 {
-    public static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+    // Snapshots are read by people in pull-request diffs and are never embedded in HTML, so the relaxed encoder
+    // keeps non-ASCII text and characters such as ' + < > & readable. Quotes, backslashes and control characters
+    // are still escaped, and parsing accepts both forms.
+    public static readonly JsonSerializerOptions Indented = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     public static string? GetString(JsonNode? node, string key)
         => node is JsonObject obj && obj[key] is JsonValue value && value.GetValueKind() == JsonValueKind.String
