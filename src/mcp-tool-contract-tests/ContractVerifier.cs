@@ -90,10 +90,20 @@ public static class ContractVerifier
 
     private static void ComparePromptArguments(string path, JsonObject b, JsonObject c, List<ContractChange> changes)
     {
-        static Dictionary<string, bool> Arguments(JsonObject prompt) => (prompt["arguments"] as JsonArray ?? [])
-            .OfType<JsonObject>()
-            .Where(a => Json.GetString(a, "name") is not null)
-            .ToDictionary(a => Json.GetString(a, "name")!, a => Json.GetBool(a, "required"), StringComparer.Ordinal);
+        static Dictionary<string, bool> Arguments(JsonObject prompt)
+        {
+            // Tolerates hand-edited snapshots with duplicate names: the first occurrence wins.
+            var result = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var argument in (prompt["arguments"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                if (Json.GetString(argument, "name") is { } name)
+                {
+                    result.TryAdd(name, Json.GetBool(argument, "required"));
+                }
+            }
+
+            return result;
+        }
 
         var before = Arguments(b);
         var after = Arguments(c);

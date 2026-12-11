@@ -164,19 +164,33 @@ public sealed class ToolSchemaSnapshot
 
     private static JsonObject NormalizePrompt(JsonObject prompt)
     {
-        var arguments = (prompt["arguments"] as JsonArray ?? [])
-            .OfType<JsonObject>()
-            .Select(a => new JsonObject
+        var promptName = Json.GetString(prompt, "name");
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var arguments = new List<JsonObject>();
+        foreach (var node in prompt["arguments"] as JsonArray ?? [])
+        {
+            if (node is not JsonObject argument || Json.GetString(argument, "name") is not { } name)
             {
-                ["name"] = Json.GetString(a, "name"),
-                ["description"] = Json.GetString(a, "description"),
-                ["required"] = Json.GetBool(a, "required"),
-            })
-            .OrderBy(a => Json.GetString(a, "name"), StringComparer.Ordinal);
+                throw new McpProtocolException($"Prompt '{promptName}' has an argument without a 'name'.");
+            }
+
+            if (!names.Add(name))
+            {
+                throw new McpProtocolException($"Prompt '{promptName}' lists argument '{name}' more than once.");
+            }
+
+            arguments.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["description"] = Json.GetString(argument, "description"),
+                ["required"] = Json.GetBool(argument, "required"),
+            });
+        }
+
         return new JsonObject
         {
             ["description"] = Json.GetString(prompt, "description"),
-            ["arguments"] = new JsonArray([.. arguments]),
+            ["arguments"] = new JsonArray([.. arguments.OrderBy(a => Json.GetString(a, "name"), StringComparer.Ordinal)]),
         };
     }
 
