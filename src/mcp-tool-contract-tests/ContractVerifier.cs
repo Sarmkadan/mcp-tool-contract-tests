@@ -532,15 +532,28 @@ public static class ContractVerifier
                 return;
             }
 
-            var allowedBefore = !IsFalse(before);
-            var allowedAfter = !IsFalse(after);
-            if (allowedBefore && !allowedAfter)
+            var forbiddenBefore = IsFalse(before);
+            var forbiddenAfter = IsFalse(after);
+            if (!forbiddenBefore && forbiddenAfter)
             {
                 Tighten(path, "additional properties are no longer allowed");
             }
-            else if (!allowedBefore && allowedAfter)
+            else if (forbiddenBefore && !forbiddenAfter)
             {
                 Loosen(path, "additional properties are now allowed");
+            }
+            else if (!forbiddenBefore && !forbiddenAfter)
+            {
+                var constrainedBefore = before is JsonObject;
+                var constrainedAfter = after is JsonObject;
+                if (!constrainedBefore && constrainedAfter)
+                {
+                    Tighten(path, "additional properties are now restricted by a schema");
+                }
+                else if (constrainedBefore && !constrainedAfter)
+                {
+                    Loosen(path, "additional properties are no longer restricted by a schema");
+                }
             }
         }
 

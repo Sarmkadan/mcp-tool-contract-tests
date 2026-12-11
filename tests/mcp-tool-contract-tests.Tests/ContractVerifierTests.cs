@@ -103,6 +103,69 @@ public class ContractVerifierTests
     }
 
     [Fact]
+    public void AdditionalPropertiesSchemaIntroduced_IsBreaking()
+    {
+        var report = Diff("""{"type":"object"}""", """{"type":"object","additionalProperties":{"type":"string"}}""");
+
+        var change = Assert.Single(report.Changes);
+        Assert.Equal(ChangeSeverity.Breaking, change.Severity);
+        Assert.Equal("additional properties are now restricted by a schema", change.Message);
+    }
+
+    [Fact]
+    public void AdditionalPropertiesSchemaRemoved_IsAdditive()
+    {
+        var report = Diff("""{"type":"object","additionalProperties":{"type":"string"}}""", """{"type":"object"}""");
+
+        Assert.False(report.HasBreakingChanges);
+        Assert.Single(report.Additive);
+    }
+
+    [Fact]
+    public void AdditionalPropertiesTrueToSchema_IsBreaking()
+    {
+        Assert.True(Diff("""{"type":"object","additionalProperties":true}""",
+                         """{"type":"object","additionalProperties":{"type":"string"}}""").HasBreakingChanges);
+    }
+
+    [Fact]
+    public void AdditionalPropertiesSchemaToFalse_IsBreaking()
+    {
+        Assert.True(Diff("""{"type":"object","additionalProperties":{"type":"string"}}""",
+                         """{"type":"object","additionalProperties":false}""").HasBreakingChanges);
+    }
+
+    [Fact]
+    public void AdditionalPropertiesFalseToSchema_IsAdditive()
+    {
+        var report = Diff("""{"type":"object","additionalProperties":false}""",
+                          """{"type":"object","additionalProperties":{"type":"string"}}""");
+
+        Assert.False(report.HasBreakingChanges);
+        Assert.Single(report.Additive);
+    }
+
+    [Fact]
+    public void OutputSchema_AdditionalPropertiesSchemaRemoved_IsBreaking()
+    {
+        const string input = """{"type":"object"}""";
+        var before = Schema(input, """{"type":"object","additionalProperties":{"type":"string"}}""");
+        var after = Schema(input, """{"type":"object"}""");
+
+        Assert.True(ContractVerifier.Compare(before, after).HasBreakingChanges);
+    }
+
+    [Fact]
+    public void AdditionalPropertiesSchemaNarrowed_RecursesAsBefore()
+    {
+        var report = Diff("""{"type":"object","additionalProperties":{"type":"string"}}""",
+                          """{"type":"object","additionalProperties":{"type":"integer"}}""");
+
+        Assert.All(report.Changes, c => Assert.Equal("tools/t/inputSchema/additionalProperties", c.Path));
+        Assert.Contains(report.Breaking, c => c.Message == "type changed from string to integer (narrowed)");
+    }
+
+    [Fact]
     public void NestedPropertyRemoval_ReportsFullPath()
     {
         var report = Diff(
