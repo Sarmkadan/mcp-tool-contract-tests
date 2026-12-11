@@ -271,6 +271,106 @@ internal static class Json
     public static string Text(JsonNode? node) => node?.ToJsonString() ?? "null";
 
     /// <summary>
+    /// Compares two JSON values the way JSON Schema defines equality for <c>uniqueItems</c>: numbers are equal
+    /// when their double values are equal (<c>1</c> equals <c>1.0</c>), objects are equal when they have the same
+    /// members regardless of key order, arrays are equal element by element, and other values compare by value.
+    /// </summary>
+    internal static bool SemanticEquals(JsonNode? a, JsonNode? b)
+    {
+        if (a is null || b is null)
+        {
+            return a is null && b is null;
+        }
+
+        if (TryGetNumber(a, out var x) && TryGetNumber(b, out var y))
+        {
+            return x == y;
+        }
+
+        if (a is JsonObject objA && b is JsonObject objB)
+        {
+            return objA.Count == objB.Count
+                && objA.All(p => objB.TryGetPropertyValue(p.Key, out var other) && SemanticEquals(p.Value, other));
+        }
+
+        if (a is JsonArray arrA && b is JsonArray arrB)
+        {
+            if (arrA.Count != arrB.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < arrA.Count; i++)
+            {
+                if (!SemanticEquals(arrA[i], arrB[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return JsonNode.DeepEquals(a, b);
+    }
+
+    /// <summary>
+    /// Returns true when two items of <paramref name="array"/> are equal under <see cref="SemanticEquals"/>.
+    /// Items are first bucketed by a canonical text, so only items with the same canonical text are compared.
+    /// </summary>
+    internal static bool HasSemanticDuplicate(JsonArray array)
+    {
+        var buckets = new Dictionary<string, List<JsonNode?>>(StringComparer.Ordinal);
+        foreach (var item in array)
+        {
+            var key = CanonicalText(item);
+            if (!buckets.TryGetValue(key, out var bucket))
+            {
+                buckets[key] = [item];
+            }
+            else if (bucket.Any(seen => SemanticEquals(seen, item)))
+            {
+                return true;
+            }
+            else
+            {
+                bucket.Add(item);
+            }
+        }
+
+        return false;
+    }
+
+    // Canonical text is equal for semantically equal values: numbers use their double value and object keys are sorted.
+    private static string CanonicalText(JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                return "null";
+            case JsonObject obj:
+                return "{" + string.Join(",", obj
+                    .OrderBy(p => p.Key, StringComparer.Ordinal)
+                    .Select(p => JsonSerializer.Serialize(p.Key) + ":" + CanonicalText(p.Value))) + "}";
+            case JsonArray arr:
+                return "[" + string.Join(",", arr.Select(item => CanonicalText(item))) + "]";
+            default:
+                if (TryGetNumber(node, out var d))
+                {
+                    // Negative zero compares equal to zero, so both must produce the same text.
+                    if (d == 0)
+                    {
+                        d = 0;
+                    }
+
+                    return d.ToString("R", CultureInfo.InvariantCulture);
+                }
+
+                return node.ToJsonString();
+        }
+    }
+
+    /// <summary>
     /// Yields the raw value of every string item of <paramref name="array"/>. Non-string items and
     /// non-array nodes contribute nothing.
     /// </summary>

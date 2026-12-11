@@ -139,4 +139,50 @@ public class SchemaTests
     {
         Assert.Throws<FormatException>(() => ToolSchemaSnapshot.Parse(text));
     }
+
+    [Theory]
+    [InlineData("[1, 1.0]", false)]
+    [InlineData("[0, -0.0]", false)]
+    [InlineData("[1, 2]", true)]
+    [InlineData("""[{"a":1,"b":2},{"b":2,"a":1}]""", false)]
+    [InlineData("""[{"a":1,"b":2},{"a":1,"b":3}]""", true)]
+    public void UniqueItems_UsesSemanticEquality(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"array","uniqueItems":true}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Theory]
+    [InlineData("""["a",1]""", true)]
+    [InlineData("""[1,"a"]""", false)]
+    [InlineData("""["a",1,true]""", true)]
+    public void PrefixItems_ValidatesPositions(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}]}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Theory]
+    [InlineData("""["a",1]""", true)]
+    [InlineData("""["a",1,2]""", false)]
+    public void TupleItems_WithAdditionalItemsFalse(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"array","items":[{"type":"string"},{"type":"integer"}],"additionalItems":false}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
+
+    [Theory]
+    [InlineData("""["a",1]""", false)]
+    [InlineData("""[1,2]""", true)]
+    [InlineData("""[1,2,3,4]""", false)]
+    [InlineData("""["a"]""", false)]
+    public void Contains_MinMax(string instance, bool expected)
+    {
+        var schema = JsonNode.Parse("""{"type":"array","contains":{"type":"integer"},"minContains":2,"maxContains":3}""");
+
+        Assert.Equal(expected, JsonSchemaValidator.IsValid(JsonNode.Parse(instance), schema));
+    }
 }

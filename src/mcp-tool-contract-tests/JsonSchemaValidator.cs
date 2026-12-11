@@ -167,20 +167,58 @@ internal static class JsonSchemaValidator
             errors.Add($"{path}: more than {maxItems} items");
         }
 
-        if (Json.GetBool(s, "uniqueItems"))
+        if (Json.GetBool(s, "uniqueItems") && Json.HasSemanticDuplicate(array))
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            if (array.Any(item => !seen.Add(Json.Text(item))))
+            errors.Add($"{path}: items are not unique");
+        }
+
+        // Tuple form: "prefixItems" (2020-12), or an "items" array (draft-07) whose schemas apply by position.
+        var tuple = s["prefixItems"] as JsonArray;
+        var legacyTuple = tuple is null ? s["items"] as JsonArray : null;
+        var tupleSchemas = tuple ?? legacyTuple;
+        var tupleCount = tupleSchemas?.Count ?? 0;
+        if (tupleSchemas is not null)
+        {
+            for (var i = 0; i < Math.Min(tupleCount, array.Count); i++)
             {
-                errors.Add($"{path}: items are not unique");
+                Validate(array[i], tupleSchemas[i], $"{path}[{i}]", errors);
             }
         }
 
-        if (s["items"] is JsonNode itemSchema && itemSchema is not JsonArray)
+        // The schema for elements after the tuple: "items" (2020-12, or a single schema) or "additionalItems" (draft-07 tuple).
+        var restSchema = legacyTuple is not null ? s["additionalItems"] : s["items"];
+        if (restSchema is not null && restSchema is not JsonArray)
         {
+            for (var i = tupleCount; i < array.Count; i++)
+            {
+                Validate(array[i], restSchema, $"{path}[{i}]", errors);
+            }
+        }
+
+        if (s["contains"] is JsonNode containsSchema)
+        {
+            var matches = 0;
             for (var i = 0; i < array.Count; i++)
             {
-                Validate(array[i], itemSchema, $"{path}[{i}]", errors);
+                var itemErrors = new List<string>();
+                Validate(array[i], containsSchema, $"{path}[{i}]", itemErrors);
+                if (itemErrors.Count == 0)
+                {
+                    matches++;
+                }
+            }
+
+            var minContains = Json.TryGetInt(s["minContains"], out var min) ? min : 1;
+            if (matches < minContains)
+            {
+                errors.Add(matches == 0
+                    ? $"{path}: no item matches 'contains'"
+                    : $"{path}: fewer than {minContains} items match 'contains'");
+            }
+
+            if (Json.TryGetInt(s["maxContains"], out var maxContains) && matches > maxContains)
+            {
+                errors.Add($"{path}: more than {maxContains} items match 'contains'");
             }
         }
     }
