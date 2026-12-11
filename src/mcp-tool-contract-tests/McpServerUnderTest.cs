@@ -381,7 +381,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
     {
         try
         {
-            await Session.NotifyAsync(method, parameters, cancellationToken).ConfigureAwait(false);
+            await Session.NotifyAsync(method, parameters, cancellationToken, Options.RequestTimeout).ConfigureAwait(false);
         }
         catch (McpTransportClosedException ex)
         {
@@ -407,7 +407,7 @@ public sealed class McpServerUnderTest : IAsyncDisposable
         try
         {
             var pending = Session.Expect(expectedId, "raw message");
-            await Session.WriteLineAsync(line, cancellationToken).ConfigureAwait(false);
+            await Session.WriteLineAsync(line, cancellationToken, timeout ?? Options.RequestTimeout).ConfigureAwait(false);
             return await Session.AwaitAsync(expectedId, "raw message", pending.Response, timeout ?? Options.RequestTimeout, cancellationToken)
                 .ConfigureAwait(false);
         }

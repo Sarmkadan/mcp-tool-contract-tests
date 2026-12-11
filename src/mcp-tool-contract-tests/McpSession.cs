@@ -24,6 +24,7 @@ internal sealed class McpSession : IAsyncDisposable
     private readonly Task _readLoop;
     private long _nextId;
     private volatile bool _closed;
+    private volatile bool _writeFaulted;
     private int _chunkStart;
     private int _chunkEnd;
     private bool _firstLine = true;
@@ -61,11 +62,11 @@ internal sealed class McpSession : IAsyncDisposable
     }
 
     public async Task<(long Id, Task<JsonRpcResponse> Response)> BeginRequestAsync(
-        string method, JsonNode? parameters, CancellationToken cancellationToken)
+        string method, JsonNode? parameters, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         var id = Interlocked.Increment(ref _nextId);
         var pending = Expect(id.ToString(System.Globalization.CultureInfo.InvariantCulture), method);
-        await WriteLineAsync(CreateRequest(id, method, parameters).ToJsonString(), cancellationToken).ConfigureAwait(false);
+        await WriteLineAsync(CreateRequest(id, method, parameters).ToJsonString(), cancellationToken, timeout).ConfigureAwait(false);
         return (id, pending.Response);
     }
 
@@ -113,7 +114,7 @@ internal sealed class McpSession : IAsyncDisposable
     public async Task<JsonRpcResponse> RequestAsync(
         string method, JsonNode? parameters, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var (id, response) = await BeginRequestAsync(method, parameters, cancellationToken).ConfigureAwait(false);
+        var (id, response) = await BeginRequestAsync(method, parameters, cancellationToken, timeout).ConfigureAwait(false);
         return await AwaitAsync(id.ToString(System.Globalization.CultureInfo.InvariantCulture), method, response, timeout, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -155,7 +156,7 @@ internal sealed class McpSession : IAsyncDisposable
 
     public void Forget(string key) => _pending.TryRemove(key, out _);
 
-    public Task NotifyAsync(string method, JsonNode? parameters, CancellationToken cancellationToken)
+    public Task NotifyAsync(string method, JsonNode? parameters, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         var message = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
         if (parameters is not null)
@@ -163,22 +164,70 @@ internal sealed class McpSession : IAsyncDisposable
             message["params"] = parameters.DeepClone();
         }
 
-        return WriteLineAsync(message.ToJsonString(), cancellationToken);
+        return WriteLineAsync(message.ToJsonString(), cancellationToken, timeout);
     }
 
-    public async Task WriteLineAsync(string line, CancellationToken cancellationToken)
+    /// <summary>Writes one newline-terminated line to the server's input.</summary>
+    /// <param name="line">The message without its terminator.</param>
+    /// <param name="cancellationToken">Cancellation token. Cancelling it does not mark the session as faulted.</param>
+    /// <param name="timeout">Time allowed to acquire the write lock and to finish writing the line; <c>null</c> waits without limit.</param>
+    /// <returns>A task that completes when the line is flushed.</returns>
+    /// <exception cref="McpRequestTimeoutException">
+    /// The write did not finish within <paramref name="timeout"/>, typically because the server does not read its input.
+    /// A timeout during a write leaves the stream half-written, so every later write fails with this exception too.
+    /// </exception>
+    /// <exception cref="McpTransportClosedException">The session is closed or the server input is gone.</exception>
+    public async Task WriteLineAsync(string line, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         if (_closed)
         {
             throw new McpTransportClosedException();
         }
 
+        if (_writeFaulted)
+        {
+            throw WriteFaulted();
+        }
+
         var bytes = Encoding.UTF8.GetBytes(line + "\n");
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeout is not null)
+        {
+            deadline.CancelAfter(timeout.Value);
+        }
+
         try
         {
-            await _output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-            await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await _writeLock.WaitAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeout is not null && !cancellationToken.IsCancellationRequested)
+        {
+            // Nothing was written yet, so the stream is still usable.
+            throw WriteTimedOut(timeout.Value);
+        }
+
+        try
+        {
+            if (_writeFaulted)
+            {
+                throw WriteFaulted();
+            }
+
+            async Task WriteAndFlushAsync()
+            {
+                await _output.WriteAsync(bytes, deadline.Token).ConfigureAwait(false);
+                await _output.FlushAsync(deadline.Token).ConfigureAwait(false);
+            }
+
+            // Waiting on the task, not only passing the token to the stream, bounds the wait even when the
+            // stream ignores cancellation, as process pipes do while a write is blocked.
+            await WriteAndFlushAsync().WaitAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeout is not null && !cancellationToken.IsCancellationRequested)
+        {
+            // Part of the line may have reached the server; another line would corrupt the stream.
+            _writeFaulted = true;
+            throw WriteTimedOut(timeout.Value);
         }
         catch (IOException ex)
         {
@@ -486,6 +535,13 @@ internal sealed class McpSession : IAsyncDisposable
             // Nothing to answer to.
         }
     }
+
+    private static McpRequestTimeoutException WriteTimedOut(TimeSpan timeout) => new(
+        $"Could not write the message to the server within {timeout.TotalMilliseconds:0} ms; the server is not reading its input.");
+
+    private static McpRequestTimeoutException WriteFaulted() => new(
+        "An earlier write to the server timed out part-way through a message, so the server input can no longer be used; " +
+        "the server is not reading its input.");
 
     private void AddViolation(string text)
     {

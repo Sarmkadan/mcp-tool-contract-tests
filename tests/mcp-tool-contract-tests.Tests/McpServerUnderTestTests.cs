@@ -239,6 +239,85 @@ public sealed class McpServerUnderTestTests : IDisposable
     }
 
     [Fact]
+    public async Task Request_ToServerThatNeverReadsStdin_TimesOutInsteadOfHanging()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        var options = new McpServerOptions { Initialize = false, RequestTimeout = TimeSpan.FromMilliseconds(500) };
+        await using var s = await McpServerUnderTest.StartAsync("/bin/sh", ["-c", "sleep 20"], options);
+        var argument = new JsonObject { ["text"] = new string('x', 2 * 1024 * 1024) };
+
+        var stopwatch = Stopwatch.StartNew();
+        await Assert.ThrowsAsync<McpRequestTimeoutException>(() => s.CallToolAsync("echo", argument));
+        stopwatch.Stop();
+
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(3), $"The blocked write took {stopwatch.Elapsed} to fail.");
+    }
+
+    [Fact]
+    public async Task SecondRequestAfterWriteTimeout_FailsFast()
+    {
+        if (!ShellServer.Available)
+        {
+            return;
+        }
+
+        var options = new McpServerOptions { Initialize = false, RequestTimeout = TimeSpan.FromMilliseconds(500) };
+        await using var s = await McpServerUnderTest.StartAsync("/bin/sh", ["-c", "sleep 20"], options);
+        var argument = new JsonObject { ["text"] = new string('x', 2 * 1024 * 1024) };
+        await Assert.ThrowsAsync<McpRequestTimeoutException>(() => s.CallToolAsync("echo", argument));
+
+        var stopwatch = Stopwatch.StartNew();
+        await Assert.ThrowsAsync<McpRequestTimeoutException>(() => s.SendRequestAsync("ping"));
+        stopwatch.Stop();
+
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(200), $"The second request took {stopwatch.Elapsed} to fail.");
+    }
+
+    [Fact]
+    public async Task FuzzCall_BlockedWrite_ReportsHang()
+    {
+        // Answers the handshake and tools/list, then stops reading its input for good.
+        static async Task StopsReadingAfterListing(Stream input, Stream output, CancellationToken ct)
+        {
+            using var reader = new StreamReader(input, new UTF8Encoding(false));
+            while (await reader.ReadLineAsync(ct) is { } line)
+            {
+                var message = JsonNode.Parse(line) as JsonObject;
+                var method = message?["method"]?.GetValue<string>();
+                if (method is not ("initialize" or "tools/list"))
+                {
+                    continue;
+                }
+
+                var result = method == "initialize"
+                    ? """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stuck","version":"1"}}"""
+                    : """{"tools":[{"name":"stuck","inputSchema":{"type":"object"}}]}""";
+                var response = $"{{\"jsonrpc\":\"2.0\",\"id\":{message!["id"]!.ToJsonString()},\"result\":{result}}}\n";
+                await output.WriteAsync(Encoding.UTF8.GetBytes(response), ct);
+                await output.FlushAsync(ct);
+                if (method == "tools/list")
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+
+        await using var s = await McpServerUnderTest.StartAsync(StopsReadingAfterListing);
+
+        var report = await s.FuzzToolAsync(
+            "stuck", 5, new FuzzOptions { CallTimeout = TimeSpan.FromMilliseconds(100), ThrowOnFailure = false });
+
+        Assert.NotEmpty(report.Results);
+        Assert.All(report.Results, r => Assert.Equal(FuzzOutcome.Hang, r.Outcome));
+    }
+
+    [Fact]
     public async Task ChattyStderr_OneMegabyte_DoesNotDeadlockAndKeepsTail()
     {
         if (!ShellServer.Available)
