@@ -9,6 +9,7 @@ internal static class ContractCommand
     public const int ContractFailure = 1;
     public const int UsageError = 2;
     public const int StartFailure = 3;
+    public const int Cancelled = 130;
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
@@ -28,6 +29,11 @@ internal static class ContractCommand
                 new McpServerOptions { RequestTimeout = parsed.Timeout },
                 cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await error.WriteLineAsync("Cancelled.").ConfigureAwait(false);
+            return Cancelled;
+        }
         catch (Exception ex) when (ex is McpServerStartException or McpProtocolException or InvalidOperationException)
         {
             await error.WriteLineAsync($"Could not start MCP server '{parsed.Executable}': {ex.Message}").ConfigureAwait(false);
@@ -41,6 +47,16 @@ internal static class ContractCommand
                 return parsed.Command == "snapshot"
                     ? await SnapshotAsync(server, parsed, output, cancellationToken).ConfigureAwait(false)
                     : await VerifyAsync(server, parsed, output, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await error.WriteLineAsync("Cancelled.").ConfigureAwait(false);
+                return Cancelled;
+            }
+            catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException)
+            {
+                await error.WriteLineAsync($"Snapshot error: {ex.Message}").ConfigureAwait(false);
+                return UsageError;
             }
             catch (McpProtocolException ex)
             {

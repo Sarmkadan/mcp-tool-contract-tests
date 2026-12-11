@@ -77,7 +77,7 @@ mcp-contract snapshot --out contracts/mcp-contract.snapshot.json -- uvx my-mcp-s
 
 `-h` / `--help` prints the usage and exits `0`; `--version` prints the version and exits `0`.
 
-Exit codes: `0` pass, `1` contract failure, `2` usage error, `3` the server could not be started. `--strict` also treats warnings as failures.
+Exit codes: `0` pass, `1` contract failure, `2` usage error (also a snapshot that cannot be read, parsed or written), `3` the server could not be started, `130` cancelled (Ctrl+C or a CI job cancel). `--strict` also treats warnings as failures.
 
 ### Interpreting fuzz outcomes
 
