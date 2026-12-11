@@ -75,6 +75,8 @@ mcp-contract verify --snapshots contracts --fuzz 25 -- node dist/server.js
 mcp-contract snapshot --out contracts/mcp-contract.snapshot.json -- uvx my-mcp-server
 ```
 
+`-h` / `--help` prints the usage and exits `0`; `--version` prints the version and exits `0`.
+
 Exit codes: `0` pass, `1` contract failure, `2` usage error, `3` the server could not be started. `--strict` also treats warnings as failures.
 
 ### Interpreting fuzz outcomes

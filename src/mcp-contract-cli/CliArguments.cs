@@ -21,6 +21,10 @@ internal sealed record CliArguments
           --no-conformance    Skip the protocol conformance checklist
           --strict            Treat warnings as failures
 
+        General options:
+          -h, --help          Show this help and exit
+          --version           Print the version and exit
+
         Exit codes: 0 success, 1 contract failure, 2 usage error, 3 server failed to start.
         """;
 
@@ -83,8 +87,27 @@ internal sealed record CliArguments
                 break;
             }
 
+            var name = arg;
+            string? inline = null;
+            var equals = arg.IndexOf('=', StringComparison.Ordinal);
+            if (equals >= 0)
+            {
+                name = arg[..equals];
+                inline = arg[(equals + 1)..];
+                if (name is "--update" or "--strict" or "--no-conformance")
+                {
+                    error = $"Option '{name}' does not take a value.";
+                    return null;
+                }
+            }
+
             string? Value()
             {
+                if (inline is not null)
+                {
+                    return inline.Length == 0 ? null : inline;
+                }
+
                 if (i + 1 >= args.Count)
                 {
                     return null;
@@ -100,7 +123,7 @@ internal sealed record CliArguments
                 return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= min;
             }
 
-            switch (arg)
+            switch (name)
             {
                 case "--snapshots" when command == "verify":
                     snapshots = Value() ?? string.Empty;
@@ -154,7 +177,7 @@ internal sealed record CliArguments
 
                     break;
                 default:
-                    error = $"Unknown option '{arg}' for '{command}'.";
+                    error = $"Unknown option '{name}' for '{command}'.";
                     return null;
             }
         }
