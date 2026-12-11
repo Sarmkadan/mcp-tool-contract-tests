@@ -113,7 +113,12 @@ internal static class JsonSchemaValidator
 
     private static void CheckString(JsonObject s, string value, string path, List<string> errors)
     {
-        var length = new System.Globalization.StringInfo(value).LengthInTextElements;
+        var length = 0;
+        foreach (var _ in value.EnumerateRunes())
+        {
+            length++;
+        }
+
         if (Json.TryGetInt(s["minLength"], out var minLength) && length < minLength)
         {
             errors.Add($"{path}: string shorter than {minLength}");
